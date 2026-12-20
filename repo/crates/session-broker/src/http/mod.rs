@@ -15,6 +15,7 @@ use base64::Engine as _;
 use crate::clock::Clock;
 use crate::session::{IssuedCookies, SessionMap, SessionMeta, SessionPolicy};
 
+pub mod native;
 pub mod admin;
 pub mod auth;
 pub mod authz;
@@ -261,6 +262,8 @@ pub fn router(state: AppState) -> Router {
             post(session::post_refresh).get(session::get_refresh),
         )
         .route("/logout", post(session::post_logout))
+        .route("/auth/native/start", post(native::start))
+        .route("/auth/native", post(native::submit))
         .route("/auth/providers", get(auth::providers))
         .route("/error", get(auth::error_page))
         .route("/auth/login", get(auth::login))

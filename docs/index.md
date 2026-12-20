@@ -14,6 +14,8 @@ Read these files before making changes:
 
 ## Decisions
 
+- [ADR-0020 · Invite-only native accounts](decisions/ADR-0020-native-accounts.md)
+
 - [ADR-0001: Session broker, not IdP — scope boundary and non-goals](decisions/ADR-0001-scope-boundary-and-non-goals.md)
 - [ADR-0002: Non-invalidating generation rotation with bounded grace window](decisions/ADR-0002-non-invalidating-generation-rotation.md)
 - [ADR-0003: Session lifetime decoupled from upstream tokens; refresh does no network I/O](decisions/ADR-0003-session-lifetime-decoupled-from-upstream.md)

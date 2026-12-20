@@ -6,6 +6,9 @@ Milestones are defined in
 
 ## In progress
 
+- [x] Native account JSON ceremonies and invite administration for Workbench (ADR-0020).
+- [ ] Verify the signed application domain and physical platform authenticator before macOS passkey rollout.
+
 - [x] Project container, README, project brief, invariants
 - [x] Architecture & implementation strategy (architect pass documented)
 - [x] ADR-0001..0012 written up from the strategy doc

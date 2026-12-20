@@ -1454,7 +1454,7 @@ pub struct CustodySchedule {
 pub fn live_custody_schedules(conn: &Connection) -> Result<Vec<CustodySchedule>, RepoError> {
     let mut stmt = conn.prepare(
         "SELECT custody_id, access_exp, next_refresh, status, fail_count
-         FROM custody WHERE status != 'dead' ORDER BY next_refresh",
+         FROM custody WHERE status != 'dead' AND provider_id != 'native' ORDER BY next_refresh",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((

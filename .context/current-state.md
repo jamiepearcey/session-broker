@@ -1,5 +1,7 @@
 # Current State
 
+2026-12-20 · ADR-0020 adds broker-owned native accounts and JSON ceremonies for Workbench. The workspace suite passed with 321 tests. Existing scope notes that exclude local credentials predate this change. No live rollout.
+
 _Last updated: 2026-10-11_
 
 ## Status

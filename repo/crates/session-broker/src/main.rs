@@ -184,6 +184,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .unwrap_or_else(|| format!("{}/auth/callback", config.base_url.trim_end_matches('/')));
     let provider_rows = reader.with(session_broker::store::repo::list_providers)?;
+    if provider_rows.iter().any(|p| p.id == "native") {
+        return Err("OIDC provider id native conflicts with the reserved account namespace".into());
+    }
     let providers =
         Arc::new(ProviderRegistry::boot(&config.oidc, provider_rows, redirect_uri).await?);
     tracing::info!(
@@ -192,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "identity providers loaded"
     );
     if providers.enabled().is_empty() {
-        tracing::warn!("no identity provider is enabled: /auth/login refuses until one is added");
+        tracing::warn!("no external identity provider is enabled");
     }
 
     let (schedule_tx, schedule_rx) = tokio::sync::mpsc::unbounded_channel::<ScheduleRequest>();
@@ -276,6 +279,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (_, false) => None,
     };
 
+    let native = http::native::Native::open(
+        &config.db_path.with_extension("accounts.sqlite3"),
+        config.webauthn_origin.as_deref().unwrap_or(&config.base_url),
+    )?;
     let state = AppState {
         sessions: sessions.clone(),
         clock: clock.clone(),
@@ -310,6 +317,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = session_broker::telemetry::http::instrument_router(
         http::router(state)
+            .layer(Extension(native.clone()))
             .layer(Extension(providers.clone()))
             .layer(Extension(events.clone())),
         "public",
@@ -341,7 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // edge's per-request check, and the edge is a backend like any other.
     let mut internal_app = http::internal::router(internal_state.clone())
         .merge(http::authz::router(internal_state.clone()))
-        .merge(http::admin::router(admin_state));
+        .merge(http::admin::router(admin_state).layer(Extension(native)));
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ops_state = http::ops::OpsState {
         metrics: metrics.clone(),

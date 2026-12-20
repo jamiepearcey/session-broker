@@ -134,6 +134,7 @@ impl CustodySink {
             provider_id: grant.provider_id.clone(),
         }))?;
 
+        if grant.provider_id == "native" { return Ok(()); }
         // The worker is the only owner of the schedule, so a send failure means
         // it is gone — which is a degraded broker, not a failed login. The
         // grant is safely on disk and a restart will pick it up from

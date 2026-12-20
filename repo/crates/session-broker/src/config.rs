@@ -43,6 +43,8 @@ pub struct BrokerConfig {
     /// redirect URI default and any self-referential links. Must be an
     /// absolute `http(s)://` URL.
     pub base_url: String,
+    /// The trusted HTTPS app origin when a desktop sidecar relays WebAuthn.
+    pub webauthn_origin: Option<String>,
     /// SQLite file path (§5). Relative paths resolve against the process's
     /// working directory.
     pub db_path: PathBuf,
@@ -218,6 +220,7 @@ impl BrokerConfig {
 
         let base_url = sources.get_or("base_url", "http://localhost:8080");
         validate_http_url("base_url", &base_url)?;
+        let webauthn_origin = sources.get("webauthn_origin");
 
         let db_path = PathBuf::from(sources.get_or("db_path", "session-broker.db"));
         let keyfile_path = PathBuf::from(sources.get_or("keyfile_path", "session-broker.key"));
@@ -391,6 +394,7 @@ impl BrokerConfig {
             bind_addr,
             internal_bind_addr,
             base_url,
+            webauthn_origin,
             db_path,
             keyfile_path,
             oidc: OidcConfig {

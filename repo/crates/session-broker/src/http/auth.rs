@@ -59,12 +59,18 @@ struct ProviderChoices {
 /// `GET /auth/providers` — the enabled providers, for a sign-in chooser. Public
 /// on purpose: a login page has to render before anyone has signed in, and an id
 /// and a display name are what that page would show anyway.
-pub async fn providers(Extension(registry): Extension<Arc<ProviderRegistry>>) -> Response {
-    let providers = registry
+pub async fn providers(
+    native: Option<Extension<super::native::Native>>,
+    Extension(registry): Extension<Arc<ProviderRegistry>>,
+) -> Response {
+    let mut providers: Vec<_> = registry
         .enabled()
         .into_iter()
         .map(|(id, display_name)| ProviderChoice { id, display_name })
         .collect();
+    if native.is_some_and(|n| n.enabled()) {
+        providers.insert(0, ProviderChoice { id: "native".into(), display_name: "Quant Workbench".into() });
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(ProviderChoices { providers }),
@@ -269,12 +275,15 @@ async fn resolve(
     Ok((tokens, return_to))
 }
 
-fn success_response(
+pub(super) fn success_response(
     state: &AppState,
     tokens: UpstreamTokens,
     return_to: Option<String>,
     now: Timestamp,
 ) -> Response {
+    if tokens.sub.starts_with("native|") && tokens.provider_id!="native" {
+        return error_redirect(&state.config,"invalid_subject","That subject namespace is reserved.");
+    }
     let sid = Sid(random_id());
     let custody = CustodyId(random_id());
 
@@ -485,7 +494,7 @@ fn redirect(location: &str) -> Response {
     response
 }
 
-fn append_cookie(response: &mut Response, cookie: String) {
+pub(super) fn append_cookie(response: &mut Response, cookie: String) {
     if let Ok(value) = cookie.parse() {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
@@ -498,7 +507,7 @@ fn append_cookie(response: &mut Response, cookie: String) {
 /// that already carries it: whether the session cookie name carries the
 /// `__Host-` prefix. Getting this wrong would silently break dev (loopback,
 /// non-HTTPS) logins, since `Secure` cookies are dropped there.
-fn txn_cookie_name(config: &HttpConfig) -> &'static str {
+pub(super) fn txn_cookie_name(config: &HttpConfig) -> &'static str {
     if config.session_cookie_name().starts_with("__Host-") {
         "__Host-broker_txn"
     } else {
@@ -510,7 +519,7 @@ fn txn_cookie_name(config: &HttpConfig) -> &'static str {
 /// (`Path=/; SameSite=Lax; Max-Age=...[; Secure]; HttpOnly`), so the txn
 /// cookie is indistinguishable in shape from the session/meta cookies it
 /// sits alongside — see `http/mod.rs`'s `HttpConfig::attributes`.
-fn txn_cookie(config: &HttpConfig, value: &str, max_age: i64) -> String {
+pub(super) fn txn_cookie(config: &HttpConfig, value: &str, max_age: i64) -> String {
     let name = txn_cookie_name(config);
     let mut attrs = format!("; Path=/; SameSite=Lax; Max-Age={max_age}");
     if name.starts_with("__Host-") {

@@ -26,7 +26,7 @@ use crate::store::writer::AdminWrite;
 
 const PRESETS: [&str; 6] = ["entra", "okta", "auth0", "google", "keycloak", "generic"];
 /// `default` is the config-file provider and `test` would shadow the test route.
-const RESERVED_IDS: [&str; 2] = [DEFAULT_PROVIDER, "test"];
+const RESERVED_IDS: [&str; 3] = [DEFAULT_PROVIDER, "test","native"];
 const DEFAULT_SCOPES: [&str; 4] = ["openid", "profile", "email", "offline_access"];
 const MAX_PEOPLE: i64 = 256;
 

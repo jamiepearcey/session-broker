@@ -89,6 +89,7 @@ fn refuse(status: StatusCode, error: &'static str, detail: &'static str) -> Resp
 
 pub fn router(state: AdminState) -> Router {
     Router::new()
+        .route("/admin/accounts", get(super::native::admin_route).post(super::native::admin_route))
         .route("/admin/api-keys", get(list_keys).post(create_key))
         .route("/admin/api-keys/{key_id}", delete(revoke_key))
         .route("/admin/sessions", get(list_sessions))
@@ -162,7 +163,7 @@ pub fn router(state: AdminState) -> Router {
 /// its own views with a valid key is ordinary traffic and must not be throttled;
 /// what needs a ceiling is guessing, and only a wrong key is a guess. It also
 /// means an operator can never lock themselves out by using the tool normally.
-fn authorised(
+pub(super) fn authorised(
     state: &AdminState,
     headers: &HeaderMap,
     peer: Option<&std::net::SocketAddr>,
