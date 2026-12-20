@@ -29,6 +29,8 @@ const DENIED: &str = "Check your sign-in details and try again.";
 const BUSY: &str = "Sign-in is busy. Try again shortly.";
 const EXPIRED: &str = "This request expired. Restart sign-in.";
 const STORE: &str = "Account storage unavailable.";
+/// The longest wait after failures, in seconds.
+const MAX_WAIT: i64 = 300;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone)]
@@ -180,12 +182,17 @@ impl Accounts {
                     }
                     a.invitation = hash(code)?;
                     a.expires = now + 1800;
-                    a.required = v["required"] == true;
+                    // A reissued code never drops a requirement the first one set.
+                    a.required |= v["required"] == true;
                     self.save(&a, "invited", now)?;
                 }
                 "disable" | "enable" => {
                     let mut a = prior.ok_or("Unknown account.")?;
                     a.disabled = field(&v, "action") == "disable";
+                    if !a.disabled {
+                        a.failures = 0;
+                        a.retry = 0;
+                    }
                     self.save(&a, field(&v, "action"), now)?;
                     self.attempts.clear();
                 }
@@ -335,6 +342,19 @@ fn totp(secret: Vec<u8>, name: &str) -> Result<TOTP> {
     )
     .map_err(|_| STORE)
 }
+/// The 30-second step `code` belongs to: this one or a neighbour, for a clock a little off, and later than
+/// `last`, the step of the newest code that worked, so that each code works once.
+fn code_step(secret: Vec<u8>, name: &str, code: &str, now: i64, last: i64) -> Result<Option<i64>> {
+    let generator = totp(secret, name)?;
+    let step = now / 30;
+    Ok((step - 1..=step + 1)
+        .find(|at| *at > last && *at >= 0 && generator.check(code, (*at * 30) as u64)))
+}
+/// What the wait after failures holds back: guessing a password, an invitation or a code. A passkey cannot be
+/// guessed, so somebody else's failures never keep its owner out.
+fn guessable(step: &Step, action: &str) -> bool {
+    matches!((step, action), (Step::Start, "password" | "activate") | (Step::Factor(_), _))
+}
 fn check_password(p: &str) -> Result<()> {
     if p.chars().count() < 15 || p.len() > 512 {
         Err("Use at least 15 characters and at most 512 bytes.")
@@ -368,7 +388,7 @@ impl Accounts {
         let Some(mut a) = self.load(&name)? else {
             return refuse();
         };
-        if a.disabled || a.retry > now {
+        if a.disabled || (a.retry > now && guessable(&step, action)) {
             return refuse();
         }
         let web = || {
@@ -380,8 +400,8 @@ impl Accounts {
         let mut change = "signed_in";
         let accepted = match (step, action) {
             (Step::Start, "activate") if a.password.is_empty() && a.expires > now => {
-                check_password(password)?;
                 if verify(&a.invitation, code) {
+                    check_password(password)?;
                     a.password = hash(password)?;
                     a.invitation.clear();
                     change = "activated";
@@ -402,8 +422,8 @@ impl Accounts {
             }
             (Step::Factor(_), "factor") => {
                 let secret = crypto::open(&a.totp, a.id.as_bytes()).map_err(|_| STORE)?;
-                if now / 30 > a.last && totp(secret, &name)?.check(code, now as u64) {
-                    a.last = now / 30;
+                if let Some(at) = code_step(secret, &name, code, now, a.last)? {
+                    a.last = at;
                     true
                 } else {
                     false
@@ -454,9 +474,9 @@ impl Accounts {
             }
             (Step::Manage(_), "setup") if a.totp.is_empty() => return Self::setup(name),
             (Step::Setup(_, secret), "confirm") if a.totp.is_empty() => {
-                if totp(secret.clone(), &name)?.check(code, now as u64) {
+                if let Some(at) = code_step(secret.clone(), &name, code, now, 0)? {
                     a.totp = crypto::seal(&secret, a.id.as_bytes());
-                    a.last = now / 30;
+                    a.last = at;
                     change = "authenticator_added";
                     true
                 } else {
@@ -484,7 +504,8 @@ impl Accounts {
         if !accepted {
             a.failures = a.failures.saturating_add(1);
             if a.failures >= 5 {
-                a.retry = now + (30_i64 << (a.failures - 5).min(7));
+                // Short on purpose: anybody who can reach the port can make an account wait.
+                a.retry = now + (30_i64 << (a.failures - 5).min(4)).min(MAX_WAIT);
             }
             self.save(&a, "refused", now)?;
             return Err(DENIED);
@@ -681,5 +702,45 @@ mod tests {
         assert_eq!(db.load("bob").unwrap().unwrap().failures, 5, "a try while locked is not counted");
         assert!(matches!(db.advance(Step::Start, &login(password), 145), Ok(Reply::Signed(_))));
         assert_eq!(db.load("bob").unwrap().unwrap().failures, 0);
+
+        // However many failures, the wait stays short, and an administrator can end it.
+        let mut at = 1000;
+        for _ in 0..20 {
+            assert!(db.advance(Step::Start, &login("wrong"), at).is_err());
+            let wait = db.load("bob").unwrap().unwrap().retry - at;
+            assert!(wait <= MAX_WAIT, "{wait}");
+            at += MAX_WAIT;
+        }
+        assert!(db.advance(Step::Start, &login(password), at - 1).is_err(), "locked again");
+        db.administer(json!({"action":"enable","name":"bob"}), at - 1).unwrap();
+        assert!(matches!(db.advance(Step::Start, &login(password), at - 1), Ok(Reply::Signed(_))));
+    }
+    #[test]
+    fn the_wait_holds_back_guesses_and_never_a_passkey_or_an_open_ceremony() {
+        let name = || "bob".to_string();
+        assert!(guessable(&Step::Start, "password"));
+        assert!(guessable(&Step::Start, "activate"));
+        assert!(guessable(&Step::Factor(name()), "factor"));
+        assert!(!guessable(&Step::Start, "passkey"));
+        assert!(!guessable(&Step::Manage(name()), "continue"));
+    }
+    #[test]
+    fn a_code_of_a_neighbouring_step_works_and_no_code_works_twice() {
+        let secret = vec![7; 20];
+        let code = |at: u64| totp(secret.clone(), "bob").unwrap().generate(at);
+        let step = |c: &str, now, last| code_step(secret.clone(), "bob", c, now, last).unwrap();
+        assert_eq!(step(&code(300), 330, 0), Some(10), "thirty seconds behind");
+        assert_eq!(step(&code(330), 300, 0), Some(11), "thirty seconds ahead");
+        assert_eq!(step(&code(300), 330, 10), None, "used, then shown again in the next step");
+        assert_eq!(step(&code(300), 360, 0), None, "two steps old");
+    }
+    #[test]
+    fn a_reissued_invitation_keeps_the_authenticator_requirement() {
+        let mut db = accounts();
+        for (code, required) in [("c", true), ("d", false)] {
+            db.administer(json!({"action":"invite","name":"cy","code":code.repeat(64),"required":required}), 100)
+                .unwrap();
+        }
+        assert!(db.load("cy").unwrap().unwrap().required);
     }
 }

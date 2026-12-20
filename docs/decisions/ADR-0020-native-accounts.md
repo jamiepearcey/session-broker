@@ -30,3 +30,6 @@ The WebAuthn relying party defaults to the broker domain. BROKER_WEBAUTHN_ORIGIN
 trusted app origin for a desktop relay. Never derive it from client input. A passkey requires user
 verification. TOTP uses six digits, 30-second steps and rejects a previously accepted step.
 No public signup, password-reset-by-email or account recovery bypass is provided.
+
+The wait after failed sign-ins is at most five minutes, holds back guesses only, never a passkey, and ends when an administrator allows
+the account again: a longer one would let anybody who reaches the port keep a person out.
