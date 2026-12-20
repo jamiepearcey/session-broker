@@ -144,6 +144,7 @@ a breaking change to whatever is alerting on it.
 | `session.created` | `user` | A login completes and a session is minted. |
 | `session.logged_out` | `user` | The user logs out (tombstone, INV-7). |
 | `login.failed` | `anonymous` | Callback validation fails — bad `state`, bad `nonce`, expired txn, IdP error. `reason` carries which. Audited even for unknown subjects. |
+| `session.sign_in_refused` | `anonymous` | A native account sign-in step was refused (ADR-0020). `subject` is set when the name belongs to an account, `reason` is `native`. |
 | `token.exchanged` | `backend` | `/internal/token` hands a backend the upstream token. Coalesced per `(key_id, sid)`. |
 | `token.refused` | `backend` | `/internal/token` refuses. Never coalesced. |
 | `token.issued` | `backend` / `user` | `POST /auth/token` or `POST /session/token` signs a token. `detail` carries `{aud, kind, tenant, kid, jti, ttl}`; never the token. Coalesced per (principal or subject, audience). |

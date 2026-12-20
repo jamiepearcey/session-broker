@@ -1,6 +1,7 @@
 # Current State
 
 2026-12-20 · ADR-0020 adds broker-owned native accounts and JSON ceremonies for Workbench. The workspace suite passed with 321 tests. Existing scope notes that exclude local credentials predate this change. No live rollout.
+2026-12-20 · Native accounts: per-source admission and rate limits on both sign-in routes, sessions end on credential changes and blocking, the last active account cannot be blocked, the account audit records the acting administrator, refused sign-ins are `session.sign_in_refused` audit events. The workspace suite passed with 330 tests. No live rollout.
 
 _Last updated: 2026-10-11_
 

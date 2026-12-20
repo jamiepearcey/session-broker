@@ -209,6 +209,8 @@ pub enum KillReason {
     LoggedOut,
     UpstreamRevoked,
     AdminRevoked,
+    /// The account's password, passkeys or authenticator changed.
+    CredentialsChanged,
 }
 
 /// Something a live client would want to know promptly rather than at its next
@@ -865,6 +867,20 @@ impl SessionMap {
             .collect();
         sids.iter()
             .filter(|sid| self.tombstone_session_with_reason(sid, now, KillReason::UpstreamRevoked))
+            .count()
+    }
+
+    /// Kill every live session of one subject: an account whose credentials
+    /// changed, or that an administrator blocked.
+    pub fn tombstone_by_subject(&self, sub: &str, now: Timestamp, reason: KillReason) -> usize {
+        let sids: Vec<Sid> = self
+            .sessions
+            .iter()
+            .filter(|e| e.sub == sub && e.status == SessionStatus::Alive)
+            .map(|e| e.sid.clone())
+            .collect();
+        sids.iter()
+            .filter(|sid| self.tombstone_session_with_reason(sid, now, reason))
             .count()
     }
 

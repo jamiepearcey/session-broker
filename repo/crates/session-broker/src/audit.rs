@@ -68,6 +68,8 @@ pub mod action {
     pub const SESSION_CREATED: &str = "session.created";
     pub const SESSION_LOGGED_OUT: &str = "session.logged_out";
     pub const LOGIN_FAILED: &str = "login.failed";
+    /// A native account sign-in step refused (ADR-0020).
+    pub const SESSION_SIGN_IN_REFUSED: &str = "session.sign_in_refused";
     pub const TOKEN_EXCHANGED: &str = "token.exchanged";
     pub const TOKEN_REFUSED: &str = "token.refused";
     pub const TOKEN_ISSUED: &str = "token.issued";

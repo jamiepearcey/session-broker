@@ -75,7 +75,7 @@ pub struct AdminState {
 /// (ADR-0015 does not change that), so the honest actor id is the credential,
 /// not a person. Recording `admin` with no id would be a lie of omission;
 /// recording a name nobody authenticated would be worse.
-const ADMIN_ACTOR: &str = "admin_api_key";
+pub(super) const ADMIN_ACTOR: &str = "admin_api_key";
 
 #[derive(Debug, Serialize)]
 struct ErrorBody {

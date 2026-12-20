@@ -25,23 +25,91 @@ use webauthn_rs::prelude::*;
 const SCHEMA: &str =
     "CREATE TABLE IF NOT EXISTS accounts(name TEXT PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS account_audit(at INTEGER, subject TEXT, action TEXT);";
+/// Creates the tables, and adds the `actor` column to an account audit written before it existed.
+fn prepare(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let has_actor: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('account_audit') WHERE name='actor')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_actor {
+        db.execute_batch("ALTER TABLE account_audit ADD COLUMN actor TEXT")?;
+    }
+    Ok(())
+}
 const DENIED: &str = "Check your sign-in details and try again.";
 const BUSY: &str = "Sign-in is busy. Try again shortly.";
 const EXPIRED: &str = "This request expired. Restart sign-in.";
 const STORE: &str = "Account storage unavailable.";
 /// The longest wait after failures, in seconds.
 const MAX_WAIT: i64 = 300;
+/// Sign-in requests admitted at once from one source, and in all. Admitted requests wait their turn for the
+/// account store; more than this answer busy at once, so one source never holds every place.
+const PER_SOURCE: usize = 4;
+const IN_FLIGHT: usize = 32;
+/// Open sign-ins one source may hold, and in all.
+const OPEN_PER_SOURCE: usize = 64;
+const OPEN: usize = 512;
+/// The actor recorded for a step of a sign-in that is not complete.
+const UNVERIFIED: &str = "unverified";
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone)]
-pub struct Native(Arc<Mutex<Accounts>>, Arc<std::sync::atomic::AtomicBool>);
+pub struct Native(
+    Arc<Mutex<Accounts>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<Admission>,
+);
 struct Accounts {
     db: Connection,
     web: Option<Webauthn>,
     attempts: HashMap<String, Attempt>,
     dummy: String,
+    /// Subjects whose open sessions end, with why; drained by the caller after each change.
+    ends: Vec<(String, crate::session::KillReason)>,
+}
+/// Counts the sign-in requests in progress per source (see [`PER_SOURCE`]).
+#[derive(Default)]
+struct Admission(Mutex<HashMap<String, usize>>);
+/// One admitted request; dropping it frees the place.
+struct Pass(Arc<Admission>, String);
+impl Admission {
+    fn admit(self: &Arc<Self>, source: &str) -> Option<Pass> {
+        let mut held = self.0.lock().ok()?;
+        if held.values().sum::<usize>() >= IN_FLIGHT
+            || held.get(source).copied().unwrap_or(0) >= PER_SOURCE
+        {
+            return None;
+        }
+        *held.entry(source.to_owned()).or_default() += 1;
+        Some(Pass(self.clone(), source.to_owned()))
+    }
+}
+impl Drop for Pass {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.0 .0.lock() {
+            if let Some(n) = held.get_mut(&self.1) {
+                *n -= 1;
+                if *n == 0 {
+                    held.remove(&self.1);
+                }
+            }
+        }
+    }
+}
+/// The client a sign-in request is counted against: the rate limiter's client key when one resolves, else the
+/// transport peer. Behind an edge without a configured client-IP header, the edge is one source.
+fn source(state: &AppState, peer: Option<&std::net::SocketAddr>, headers: &HeaderMap) -> String {
+    state
+        .rate_limit
+        .as_ref()
+        .and_then(|l| l.source.key(peer, headers))
+        .or_else(|| peer.map(|p| p.ip().to_string()))
+        .unwrap_or_default()
 }
 struct Attempt {
+    source: String,
     until: i64,
     destination: Option<String>,
     nonce: String,
@@ -102,7 +170,7 @@ impl Native {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
-        db.execute_batch(SCHEMA)?;
+        prepare(&db)?;
         let url = Url::parse(origin)?;
         if url.scheme() != "https"
             && !(url.scheme() == "http"
@@ -125,8 +193,10 @@ impl Native {
                 web,
                 attempts: HashMap::new(),
                 dummy: hash(&random_id())?,
+                ends: Vec::new(),
             })),
             Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
+            Arc::default(),
         ))
     }
     pub(super) fn enabled(&self) -> bool {
@@ -145,7 +215,7 @@ impl Accounts {
         data.map(|s| serde_json::from_str(&s).map_err(|_| STORE))
             .transpose()
     }
-    fn save(&mut self, a: &Account, action: &str, now: i64) -> Result<()> {
+    fn save(&mut self, a: &Account, action: &str, actor: &str, now: i64) -> Result<()> {
         let tx = self.db.transaction().map_err(|_| STORE)?;
         tx.execute(
             "INSERT OR REPLACE INTO accounts VALUES(?,?)",
@@ -153,13 +223,14 @@ impl Accounts {
         )
         .map_err(|_| STORE)?;
         tx.execute(
-            "INSERT INTO account_audit VALUES(?,?,?)",
-            params![now, a.id, action],
+            "INSERT INTO account_audit(at,subject,action,actor) VALUES(?,?,?,?)",
+            params![now, a.id, action, actor],
         )
         .map_err(|_| STORE)?;
         tx.commit().map_err(|_| STORE)
     }
-    fn administer(&mut self, v: Value, now: i64) -> Result<Value> {
+    /// Lists the accounts, after applying the change in `v` when there is one. `actor` names who asked.
+    fn administer(&mut self, v: Value, actor: &str, now: i64) -> Result<Value> {
         let name = field(&v, "name").to_ascii_lowercase();
         if !v.is_null() {
             if !valid_name(&name) {
@@ -184,7 +255,7 @@ impl Accounts {
                     a.expires = now + 1800;
                     // A reissued code never drops a requirement the first one set.
                     a.required |= v["required"] == true;
-                    self.save(&a, "invited", now)?;
+                    self.save(&a, "invited", actor, now)?;
                 }
                 "disable" | "enable" => {
                     let mut a = prior.ok_or("Unknown account.")?;
@@ -192,9 +263,15 @@ impl Accounts {
                     if !a.disabled {
                         a.failures = 0;
                         a.retry = 0;
+                    } else if !a.password.is_empty() && !self.another_active(&name)? {
+                        return Err("Another active account must remain enabled.");
                     }
-                    self.save(&a, field(&v, "action"), now)?;
+                    self.save(&a, field(&v, "action"), actor, now)?;
                     self.attempts.clear();
+                    if a.disabled {
+                        self.ends
+                            .push((a.id.clone(), crate::session::KillReason::AdminRevoked));
+                    }
                 }
                 _ => return Err("Unknown account action."),
             }
@@ -212,6 +289,38 @@ impl Accounts {
             list.push(json!({"name":a.name,"sub":a.id,"pending":a.password.is_empty(),"disabled":a.disabled,"required":a.required,"totp":!a.totp.is_empty(),"passkeys":a.keys.len()}));
         }
         Ok(json!({"accounts":list,"passkeys":self.web.is_some()}))
+    }
+    /// Whether an activated account other than `name` can still sign in.
+    fn another_active(&self, name: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE name<>? \
+                 AND json_extract(data,'$.disabled')=0 AND json_extract(data,'$.password')<>'')",
+                [name],
+                |r| r.get(0),
+            )
+            .map_err(|_| STORE)
+    }
+    /// Holds a new sign-in for `source`, or refuses when that source or everyone holds the most allowed.
+    fn open(&mut self, source: &str, destination: Option<String>, now: i64) -> Result<(String, String)> {
+        self.attempts.retain(|_, t| t.until > now);
+        if self.attempts.len() >= OPEN
+            || self.attempts.values().filter(|t| t.source == source).count() >= OPEN_PER_SOURCE
+        {
+            return Err(BUSY);
+        }
+        let (id, nonce) = (random_id(), random_id());
+        self.attempts.insert(
+            id.clone(),
+            Attempt {
+                source: source.to_owned(),
+                until: now + 300,
+                nonce: nonce.clone(),
+                destination,
+                step: Step::Start,
+            },
+        );
+        Ok((id, nonce))
     }
 }
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -242,10 +351,23 @@ pub(super) async fn admin_route(
             Err(_) => return error("Invalid request."),
         }
     };
-    let now = state.clock.now().secs();
+    // The listener is authorised by key above, so the caller's own name for the administrator is recorded as given.
+    let actor = headers
+        .get("x-admin-actor")
+        .and_then(|h| h.to_str().ok())
+        .filter(|s| (1..=512).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_graphic()))
+        .unwrap_or(admin::ADMIN_ACTOR)
+        .to_owned();
+    let clock = state.clock.now();
+    let now = clock.secs();
+    let sessions = state.sessions.clone();
     match tokio::task::spawn_blocking(move || {
         let mut db = native.0.lock().map_err(|_| STORE)?;
-        let list = db.administer(v, now)?;
+        let list = db.administer(v, &actor, now);
+        for (sub, reason) in db.ends.drain(..) {
+            sessions.tombstone_by_subject(&sub, clock, reason);
+        }
+        let list = list?;
         native.1.store(
             list["accounts"]
                 .as_array()
@@ -290,6 +412,10 @@ pub(super) async fn start(
             return response;
         }
     }
+    let source = source(&state, peer.as_ref(), &headers);
+    let Some(pass) = native.2.admit(&source) else {
+        return error(BUSY);
+    };
     let destination = match request.get("attempt") {
         None => None,
         Some(Value::String(id)) => {
@@ -301,27 +427,20 @@ pub(super) async fn start(
         }
         _ => return error(DENIED),
     };
-    let Ok(mut a) = native.0.try_lock() else {
-        return error(BUSY);
-    };
     let now = state.clock.now().secs();
-    a.attempts.retain(|_, t| t.until > now);
-    if a.attempts.len() >= 512 {
-        return error(BUSY);
-    }
-    let id = random_id();
-    let nonce = random_id();
-
-    a.attempts.insert(
-        id.clone(),
-        Attempt {
-            until: now + 300,
-            nonce: nonce.clone(),
-            destination,
-            step: Step::Start,
-        },
-    );
-    let mut r = Json(json!({"nonce":nonce,"passkeys":a.web.is_some()})).into_response();
+    let opened = tokio::task::spawn_blocking(move || {
+        let _pass = pass;
+        let mut a = native.0.lock().map_err(|_| STORE)?;
+        let (id, nonce) = a.open(&source, destination, now)?;
+        Ok::<_, &'static str>((id, nonce, a.web.is_some()))
+    })
+    .await;
+    let (id, nonce, passkeys) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(e)) => return error(e),
+        Err(_) => return error(STORE),
+    };
+    let mut r = Json(json!({"nonce":nonce,"passkeys":passkeys})).into_response();
     auth::append_cookie(&mut r, auth::txn_cookie(&state.config, &id, 300));
     r
 }
@@ -362,17 +481,21 @@ fn check_password(p: &str) -> Result<()> {
         Ok(())
     }
 }
+/// The account a sign-in step is about: the name typed at the start, then the one the ceremony holds.
+fn step_name(step: &Step, v: &Value) -> String {
+    match step {
+        Step::Start => field(v, "name").to_ascii_lowercase(),
+        Step::Login(n, _)
+        | Step::Register(n, _)
+        | Step::Manage(n)
+        | Step::Setup(n, _)
+        | Step::Factor(n) => n.clone(),
+    }
+}
 impl Accounts {
     fn advance(&mut self, step: Step, v: &Value, now: i64) -> Result<Reply> {
         let action = field(v, "action");
-        let name = match &step {
-            Step::Start => field(v, "name").to_ascii_lowercase(),
-            Step::Login(n, _)
-            | Step::Register(n, _)
-            | Step::Manage(n)
-            | Step::Setup(n, _)
-            | Step::Factor(n) => n.clone(),
-        };
+        let name = step_name(&step, v);
         if !valid_name(&name) {
             return Err(DENIED);
         }
@@ -507,12 +630,21 @@ impl Accounts {
                 // Short on purpose: anybody who can reach the port can make an account wait.
                 a.retry = now + (30_i64 << (a.failures - 5).min(4)).min(MAX_WAIT);
             }
-            self.save(&a, "refused", now)?;
+            self.save(&a, "refused", UNVERIFIED, now)?;
             return Err(DENIED);
         }
         a.failures = 0;
         a.retry = 0;
-        self.save(&a, change, now)?;
+        let actor = a.id.clone();
+        self.save(&a, change, &actor, now)?;
+        if matches!(
+            change,
+            "password_changed" | "passkeys_removed" | "authenticator_removed"
+        ) {
+            // A session opened with the old credentials ends with them.
+            self.ends
+                .push((a.id.clone(), crate::session::KillReason::CredentialsChanged));
+        }
         if change != "signed_in" {
             // An already open management ceremony must not restore a removed factor.
             self.attempts.retain(|_, t| match &t.step {
@@ -549,12 +681,21 @@ impl Accounts {
 pub(super) async fn submit(
     State(state): State<AppState>,
     Extension(native): Extension<Native>,
+    guards::PeerAddr(peer): guards::PeerAddr,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if !same_origin(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if let Some(limit) = &state.rate_limit {
+        if let Some(response) = limit.check(peer.as_ref(), &headers, "native") {
+            return response;
+        }
+    }
+    let Some(pass) = native.2.admit(&source(&state, peer.as_ref(), &headers)) else {
+        return error(BUSY);
+    };
     let Some(id) =
         guards::cookie(&headers, auth::txn_cookie_name(&state.config)).map(str::to_owned)
     else {
@@ -565,15 +706,37 @@ pub(super) async fn submit(
     };
     let now = state.clock.now();
     let result = tokio::task::spawn_blocking(move || {
-        // Bound memory-hard work. Never queue an unbounded number of password checks.
-        let mut a = native.0.try_lock().map_err(|_| BUSY)?;
+        // Memory-hard work waits its turn here; admission above bounds how many requests wait.
+        let _pass = pass;
+        let mut a = native.0.lock().map_err(|_| STORE)?;
         let Some(mut t) = a.attempts.remove(&id) else {
             return Err(EXPIRED);
         };
         if t.until <= now.secs() || field(&v, "nonce") != t.nonce {
             return Err(EXPIRED);
         }
-        match a.advance(t.step, &v, now.secs())? {
+        let name = step_name(&t.step, &v);
+        let advanced = a.advance(t.step, &v, now.secs());
+        for (sub, reason) in a.ends.drain(..) {
+            state.sessions.tombstone_by_subject(&sub, now, reason);
+        }
+        if advanced.as_ref().err() == Some(&DENIED) {
+            if let Some(sink) = &state.audit {
+                let mut event = crate::audit::Event::new(
+                    crate::audit::action::SESSION_SIGN_IN_REFUSED,
+                    crate::audit::Outcome::Failure,
+                    crate::audit::ActorKind::Anonymous,
+                    now,
+                )
+                .reason("native");
+                // Only a name that belongs to an account is recorded: a typed name may be anything.
+                if let Some(account) = valid_name(&name).then(|| a.load(&name).ok().flatten()).flatten() {
+                    event = event.subject(account.id);
+                }
+                sink.record(event);
+            }
+        }
+        match advanced? {
             Reply::Next(step, value) => {
                 t.step = step;
                 a.attempts.insert(id, t);
@@ -619,16 +782,318 @@ pub(super) async fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::{AuditConfig, AuditSink};
+    use crate::clock::{TestClock, Timestamp};
+    use crate::session::{CustodyId, KillReason, SessionMap, SessionPolicy, Sid};
+    use crate::store::{writer::Writer, Reader};
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tower::ServiceExt as _;
+
+    const T0: Timestamp = Timestamp(1_700_000_000);
+    const ADMIN_KEY: &str = "an-admin-key-that-is-at-least-32-chars";
+    const ORIGIN: &str = "https://app.example.com";
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
     fn accounts() -> Accounts {
         crypto::init_ephemeral();
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(SCHEMA).unwrap();
+        prepare(&db).unwrap();
         Accounts {
             db,
             web: None,
             attempts: HashMap::new(),
             dummy: hash("unused").unwrap(),
+            ends: Vec::new(),
         }
+    }
+    /// An account `name` with `password`, activated.
+    fn active(db: &mut Accounts, name: &str, password: &str) -> String {
+        let code = "e".repeat(64);
+        db.administer(json!({"action":"invite","name":name,"code":code}), "t", 100)
+            .unwrap();
+        db.advance(
+            Step::Start,
+            &json!({"action":"activate","name":name,"password":password,"code":code}),
+            101,
+        )
+        .unwrap();
+        db.load(name).unwrap().unwrap().id
+    }
+
+    /// The public and admin routers over one account store, one session map and a real audit store.
+    struct Stack {
+        public: axum::Router,
+        admin: axum::Router,
+        sessions: Arc<SessionMap>,
+        reader: Arc<Reader>,
+        native: Native,
+        _writer: Writer,
+    }
+    fn stack(burst: Option<u32>) -> Stack {
+        let path = std::env::temp_dir().join(format!(
+            "session-broker-native-{}-{}.sqlite3",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let keyfile = path.with_extension("key");
+        let writer = Writer::spawn(crate::store::open(&path, &keyfile).unwrap());
+        let reader = Arc::new(Reader::new(crate::store::open(&path, &keyfile).unwrap()));
+        let metrics = crate::telemetry::Metrics::new();
+        let audit = AuditSink::new(writer.handle(), metrics.clone(), AuditConfig::default());
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(TestClock::new(T0));
+        let policy = SessionPolicy::default();
+        let sessions = Arc::new(SessionMap::new(policy));
+        let native = Native(
+            Arc::new(Mutex::new(accounts())),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::default(),
+        );
+        let rate_limit = burst.map(|burst| guards::RateLimit {
+            limiter: Arc::new(crate::ratelimit::Limiter::new(
+                crate::ratelimit::Quota::new(burst, 3600),
+                100,
+            )),
+            source: crate::ratelimit::ClientSource::Header("x-forwarded-for".into()),
+            metrics: metrics.clone(),
+            lane: "public",
+        });
+        let state = AppState {
+            sessions: sessions.clone(),
+            clock: clock.clone(),
+            config: Arc::new(super::super::HttpConfig::new(ORIGIN, &policy).unwrap()),
+            custody: None,
+            audit: Some(audit.clone()),
+            metrics: metrics.clone(),
+            rate_limit,
+            issuer: None,
+        };
+        let public = super::super::router(state).layer(Extension(native.clone()));
+        let admin = admin::router(admin::AdminState {
+            sessions: sessions.clone(),
+            reader: reader.clone(),
+            writer: writer.handle(),
+            clock,
+            admin_key: Some(Arc::from(ADMIN_KEY)),
+            audit: Some(audit),
+            log: None,
+            metrics,
+            rate_limit: None,
+            issuer: None,
+            providers: Arc::new(crate::providers::ProviderRegistry::empty("http://localhost/auth/callback")),
+        })
+        .layer(Extension(native.clone()));
+        Stack { public, admin, sessions, reader, native, _writer: writer }
+    }
+    impl Stack {
+        async fn native(&self, path: &str, client: &str, cookie: &str, body: Value) -> Response {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("sec-fetch-site", "same-origin")
+                .header("origin", ORIGIN)
+                .header("x-forwarded-for", client)
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            self.public.clone().oneshot(request).await.unwrap()
+        }
+        /// Starts a sign-in for `client`: its transaction cookie and nonce.
+        async fn begin(&self, client: &str) -> (String, String) {
+            let r = self.native("/auth/native/start", client, "", json!({})).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let cookie = r.headers()[header::SET_COOKIE].to_str().unwrap();
+            let cookie = cookie.split(';').next().unwrap().to_owned();
+            (cookie, body(r).await["nonce"].as_str().unwrap().to_owned())
+        }
+        async fn account(&self, actor: Option<&str>, change: Value) -> Response {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/admin/accounts")
+                .header("authorization", format!("Bearer {ADMIN_KEY}"))
+                .header("content-type", "application/json");
+            if let Some(actor) = actor {
+                request = request.header("x-admin-actor", actor);
+            }
+            let request = request.body(Body::from(change.to_string())).unwrap();
+            self.admin.clone().oneshot(request).await.unwrap()
+        }
+        /// Whether session `sid` was still open (it is ended by asking).
+        fn was_open(&self, sid: &str) -> bool {
+            self.sessions.tombstone_session(&Sid(sid.into()), T0)
+        }
+    }
+    async fn body(r: Response) -> Value {
+        let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn one_source_holds_a_few_places_and_never_all_of_them() {
+        let admission = Arc::new(Admission::default());
+        let held: Vec<_> = (0..PER_SOURCE).map(|_| admission.admit("a").unwrap()).collect();
+        assert!(admission.admit("a").is_none(), "a fifth request from one source waits for none");
+        let other = admission.admit("b");
+        assert!(other.is_some(), "another source is still admitted");
+        drop(held);
+        assert!(admission.admit("a").is_some(), "a finished request frees its place");
+
+        let mut db = accounts();
+        for _ in 0..OPEN_PER_SOURCE {
+            db.open("a", None, 100).unwrap();
+        }
+        assert_eq!(db.open("a", None, 100).err(), Some(BUSY));
+        assert!(db.open("b", None, 100).is_ok(), "one source's open sign-ins leave room for others");
+        assert!(db.open("a", None, 401).is_ok(), "expired sign-ins are no longer held");
+    }
+
+    #[tokio::test]
+    async fn each_sign_in_step_spends_from_the_clients_rate_limit() {
+        let stack = stack(Some(2));
+        for _ in 0..2 {
+            let r = stack.native("/auth/native", "10.0.0.1", "", json!({})).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+        let r = stack.native("/auth/native", "10.0.0.1", "", json!({})).await;
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let r = stack.native("/auth/native", "10.0.0.2", "", json!({})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "another client is not limited");
+    }
+
+    #[tokio::test]
+    async fn changed_credentials_and_a_block_end_the_accounts_open_sessions() {
+        let stack = stack(None);
+        let password = "a long test password";
+        let sub = active(&mut stack.native.0.lock().unwrap(), "ada", password);
+        let other = active(&mut stack.native.0.lock().unwrap(), "bob", password);
+        let open = |n: &str, sub: &str| {
+            stack.sessions.create(Sid(n.into()), CustodyId(n.into()), sub.to_owned(), T0);
+        };
+        open("s1", &sub);
+        open("s2", &sub);
+        open("s3", &other);
+
+        let (cookie, nonce) = stack.begin("10.0.0.1").await;
+        let r = stack
+            .native("/auth/native", "10.0.0.1", &cookie, json!({"action":"password","name":"ada","password":password,"manage":true,"nonce":nonce}))
+            .await;
+        assert_eq!(body(r).await["step"], "manage");
+        let r = stack
+            .native("/auth/native", "10.0.0.1", &cookie, json!({"action":"change","password":"a new long test password","nonce":nonce}))
+            .await;
+        assert_eq!(body(r).await["step"], "manage");
+        assert!(!stack.was_open("s1") && !stack.was_open("s2"), "the password change ended them");
+
+        for change in ["remove_keys", "remove_totp"] {
+            let mut db = stack.native.0.lock().unwrap();
+            db.advance(Step::Manage("ada".into()), &json!({ "action": change }), 200)
+                .unwrap();
+            assert_eq!(db.ends, vec![(sub.clone(), KillReason::CredentialsChanged)], "{change}");
+            db.ends.clear();
+        }
+
+        let r = stack.account(None, json!({"action":"disable","name":"bob"})).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!stack.was_open("s3"), "blocking bob ended his session");
+    }
+
+    #[test]
+    fn the_last_active_account_cannot_be_blocked_and_a_pending_invitation_can() {
+        let mut db = accounts();
+        active(&mut db, "ada", "a long test password");
+        db.administer(json!({"action":"invite","name":"cy","code":"f".repeat(64)}), "t", 102)
+            .unwrap();
+        assert_eq!(
+            db.administer(json!({"action":"disable","name":"ada"}), "t", 103).err(),
+            Some("Another active account must remain enabled.")
+        );
+        assert!(!db.load("ada").unwrap().unwrap().disabled);
+        db.administer(json!({"action":"disable","name":"cy"}), "t", 104)
+            .unwrap();
+        active(&mut db, "bob", "another long test password");
+        db.administer(json!({"action":"disable","name":"ada"}), "t", 105)
+            .unwrap();
+        assert!(db.administer(json!({"action":"disable","name":"bob"}), "t", 106).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_account_audit_names_the_administrator_and_refused_sign_ins_are_session_events() {
+        let stack = stack(None);
+        let r = stack
+            .account(Some("human:session-broker:iss:native%7Cabc"), json!({"action":"invite","name":"ada","code":"a".repeat(64)}))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        stack
+            .account(Some("bad actor"), json!({"action":"invite","name":"bob","code":"b".repeat(64)}))
+            .await;
+        let actors: Vec<(String, String)> = {
+            let db = stack.native.0.lock().unwrap();
+            let mut q = db.db.prepare("SELECT action, actor FROM account_audit ORDER BY rowid").unwrap();
+            q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            actors,
+            vec![
+                ("invited".into(), "human:session-broker:iss:native%7Cabc".into()),
+                ("invited".into(), admin::ADMIN_ACTOR.into()),
+            ]
+        );
+
+        let sub = active(&mut stack.native.0.lock().unwrap(), "cy", "a long test password");
+        for name in ["cy", "nobody"] {
+            let (cookie, nonce) = stack.begin("10.0.0.1").await;
+            let r = stack
+                .native("/auth/native", "10.0.0.1", &cookie, json!({"action":"password","name":name,"password":"wrong","nonce":nonce}))
+                .await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+        let mut rows = vec![];
+        for _ in 0..300 {
+            rows = stack.reader.with(|c| {
+                crate::store::repo::list_audit(
+                    c,
+                    &crate::store::repo::AuditQuery {
+                        since: None,
+                        until: None,
+                        action_prefix: Some("session.".into()),
+                        subject: None,
+                        outcome: None,
+                        actor_kind: None,
+                        before_seq: None,
+                        limit: 10,
+                    },
+                )
+                .unwrap()
+            });
+            if rows.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut seen: Vec<_> = rows.iter().map(|r| (r.row.action.clone(), r.row.subject.clone())).collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("session.sign_in_refused".to_string(), None),
+                ("session.sign_in_refused".to_string(), Some(sub)),
+            ]
+        );
+        let actor: String = stack
+            .native
+            .0
+            .lock()
+            .unwrap()
+            .db
+            .query_row("SELECT actor FROM account_audit WHERE action='refused'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(actor, UNVERIFIED);
     }
     #[test]
     fn mandatory_enrolment_precedes_session_and_a_code_cannot_be_replayed() {
@@ -638,6 +1103,7 @@ mod tests {
         let listing = db
             .administer(
                 json!({"action":"invite","name":"Ada","code":code,"required":true}),
+                "t",
                 100,
             )
             .unwrap();
@@ -677,7 +1143,9 @@ mod tests {
             Ok(Reply::Signed(_))
         ));
         assert!(db.advance(Step::Factor(name), &factor, 151).is_err());
-        db.administer(json!({"action":"disable","name":"ada"}), 152)
+        // Another active account remains, so this one can be blocked.
+        active(&mut db, "zed", "another long test password");
+        db.administer(json!({"action":"disable","name":"ada"}), "t", 152)
             .unwrap();
         assert!(db.advance(Step::Start, &login, 153).is_err());
     }
@@ -685,7 +1153,7 @@ mod tests {
     fn five_wrong_passwords_lock_the_account_for_a_while_and_a_right_one_resets_the_count() {
         let mut db = accounts();
         let (code, password) = ("b".repeat(64), "another long test password");
-        db.administer(json!({"action":"invite","name":"bob","code":code,"required":false}), 100)
+        db.administer(json!({"action":"invite","name":"bob","code":code,"required":false}), "t", 100)
             .unwrap();
         let login = |p: &str| json!({"action":"password","name":"bob","password":p});
         assert!(db.advance(Step::Start, &login(password), 101).is_err(), "not activated yet");
@@ -712,7 +1180,7 @@ mod tests {
             at += MAX_WAIT;
         }
         assert!(db.advance(Step::Start, &login(password), at - 1).is_err(), "locked again");
-        db.administer(json!({"action":"enable","name":"bob"}), at - 1).unwrap();
+        db.administer(json!({"action":"enable","name":"bob"}), "t", at - 1).unwrap();
         assert!(matches!(db.advance(Step::Start, &login(password), at - 1), Ok(Reply::Signed(_))));
     }
     #[test]
@@ -738,7 +1206,7 @@ mod tests {
     fn a_reissued_invitation_keeps_the_authenticator_requirement() {
         let mut db = accounts();
         for (code, required) in [("c", true), ("d", false)] {
-            db.administer(json!({"action":"invite","name":"cy","code":code.repeat(64),"required":required}), 100)
+            db.administer(json!({"action":"invite","name":"cy","code":code.repeat(64),"required":required}), "t", 100)
                 .unwrap();
         }
         assert!(db.load("cy").unwrap().unwrap().required);
