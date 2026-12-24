@@ -5,8 +5,19 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Build OpenSSL from source (the `openssl-src` release pinned in Cargo.lock) and link it into the
+# binary, instead of linking the build machine's shared libssl/libcrypto. For a binary that is
+# copied to machines with no OpenSSL installed, such as a desktop bundle. OpenSSL is in the graph
+# only through `webauthn-rs` (passkey signature and attestation checks against roots the caller
+# supplies). TLS is rustls either way, so this changes no certificate verification and no roots.
+# Needs perl, make and a C compiler at build time. Off by default: the image build is unchanged.
+vendored-openssl = ["dep:openssl", "openssl/vendored"]
+
 [dependencies]
 argon2 = "0.5"
+# Named only so `vendored-openssl` can switch its build; no code here calls it directly.
+openssl = { version = "0.10", optional = true }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 webauthn-rs = "0.5"
 axum.workspace = true
