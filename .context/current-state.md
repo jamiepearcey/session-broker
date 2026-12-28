@@ -1,5 +1,7 @@
 # Current State
 
+2026-12-28 · Native authenticator codes can be corrected inside their original challenge until account backoff. Challenge expiry, replay protection and failure auditing still apply.
+
 2026-12-28 · ADR-0020 adds a localhost-only passkey page for desktop sign-in and registration using existing native transactions and the desktop handoff. Workspace tests passed (331 passed, one ignored). Chromium virtual-authenticator registration and sign-in passed against the built broker. No live rollout.
 
 2026-12-20 · ADR-0020 adds broker-owned native accounts and JSON ceremonies for Workbench. The workspace suite passed with 321 tests. Existing scope notes that exclude local credentials predate this change. No live rollout.

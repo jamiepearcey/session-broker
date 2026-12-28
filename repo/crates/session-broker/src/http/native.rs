@@ -472,6 +472,7 @@ pub(super) async fn start(
 
 enum Reply {
     Next(Step, Value),
+    RetryCode(Step),
     Signed(String),
 }
 fn totp(secret: Vec<u8>, name: &str) -> Result<TOTP> {
@@ -497,7 +498,10 @@ fn code_step(secret: Vec<u8>, name: &str, code: &str, now: i64, last: i64) -> Re
 /// What the wait after failures holds back: guessing a password, an invitation or a code. A passkey cannot be
 /// guessed, so somebody else's failures never keep its owner out.
 fn guessable(step: &Step, action: &str) -> bool {
-    matches!((step, action), (Step::Start, "password" | "activate") | (Step::Factor(_), _))
+    matches!(
+        (step, action),
+        (Step::Start, "password" | "activate") | (Step::Factor(_), _) | (Step::Setup(..), "confirm")
+    )
 }
 fn check_password(p: &str) -> Result<()> {
     if p.chars().count() < 15 || p.len() > 512 {
@@ -546,6 +550,7 @@ impl Accounts {
         };
         let code = field(v, "code");
         let mut change = "signed_in";
+        let mut retry_code = None;
         let accepted = match (step, action) {
             (Step::Start, "activate") if a.password.is_empty() && a.expires > now => {
                 if verify(&a.invitation, code) {
@@ -574,6 +579,7 @@ impl Accounts {
                     a.last = at;
                     true
                 } else {
+                    retry_code = Some(Step::Factor(name.clone()));
                     false
                 }
             }
@@ -628,6 +634,7 @@ impl Accounts {
                     change = "authenticator_added";
                     true
                 } else {
+                    retry_code = Some(Step::Setup(name.clone(), secret));
                     false
                 }
             }
@@ -656,6 +663,9 @@ impl Accounts {
                 a.retry = now + (30_i64 << (a.failures - 5).min(4)).min(MAX_WAIT);
             }
             self.save(&a, "refused", UNVERIFIED, now)?;
+            if let Some(step) = retry_code.filter(|_| a.retry <= now) {
+                return Ok(Reply::RetryCode(step));
+            }
             return Err(DENIED);
         }
         a.failures = 0;
@@ -745,7 +755,7 @@ pub(super) async fn submit(
         for (sub, reason) in a.ends.drain(..) {
             state.sessions.tombstone_by_subject(&sub, now, reason);
         }
-        if advanced.as_ref().err() == Some(&DENIED) {
+        if advanced.as_ref().err() == Some(&DENIED) || matches!(&advanced, Ok(Reply::RetryCode(_))) {
             if let Some(sink) = &state.audit {
                 let mut event = crate::audit::Event::new(
                     crate::audit::action::SESSION_SIGN_IN_REFUSED,
@@ -766,6 +776,14 @@ pub(super) async fn submit(
                 t.step = step;
                 a.attempts.insert(id, t);
                 Ok(Json(value).into_response())
+            }
+            Reply::RetryCode(step) => {
+                t.step = step;
+                a.attempts.insert(id, t);
+                Ok((StatusCode::BAD_REQUEST, Json(json!({
+                    "error": "invalid_authenticator_code",
+                    "detail": "Code not accepted. Try a fresh code from your authenticator."
+                }))).into_response())
             }
             Reply::Signed(sub) => {
                 // The durable custody parent exists for the session FK only. No bearer
@@ -1020,6 +1038,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_authenticator_code_keeps_the_challenge_until_backoff() {
+        let stack = stack(None);
+        let client = "10.0.0.1";
+        let invitation = "a".repeat(64);
+        let password = "a long test password";
+        let r = stack.account(None, json!({"action":"invite","name":"ada","code":invitation,"required":true})).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let (cookie, nonce) = stack.begin(client).await;
+        let r = stack.native("/auth/native", client, &cookie,
+            json!({"action":"activate","name":"ada","code":invitation,"password":password,"nonce":nonce})).await;
+        let setup = body(r).await;
+        assert_eq!(setup["step"], "setup");
+        let secret = totp_rs::Secret::Encoded(setup["key"].as_str().unwrap().into()).to_bytes().unwrap();
+        let r = stack.native("/auth/native", client, &cookie,
+            json!({"action":"confirm","code":"wrong","nonce":nonce})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(!r.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(body(r).await["error"], "invalid_authenticator_code");
+        let valid = totp(secret, "ada").unwrap().generate(T0.secs() as u64);
+        let r = stack.native("/auth/native", client, &cookie,
+            json!({"action":"confirm","code":valid,"nonce":nonce})).await;
+        assert_eq!(body(r).await["step"], "manage");
+
+        let (cookie, nonce) = stack.begin(client).await;
+        let r = stack.native("/auth/native", client, &cookie,
+            json!({"action":"password","name":"ada","password":password,"nonce":nonce})).await;
+        assert_eq!(body(r).await["step"], "factor");
+        for _ in 0..4 {
+            let r = stack.native("/auth/native", client, &cookie,
+                json!({"action":"factor","code":valid,"nonce":nonce})).await;
+            assert_eq!(body(r).await["error"], "invalid_authenticator_code", "replayed code never signs in");
+        }
+        let refused = json!({"action":"factor","code":"wrong","nonce":nonce});
+        let r = stack.native("/auth/native", client, &cookie, refused.clone()).await;
+        assert_eq!(body(r).await["detail"], DENIED);
+        let r = stack.native("/auth/native", client, &cookie, refused).await;
+        assert_eq!(body(r).await["detail"], EXPIRED);
+    }
+
+    #[tokio::test]
     async fn changed_credentials_and_a_block_end_the_accounts_open_sessions() {
         let stack = stack(None);
         let password = "a long test password";
@@ -1198,7 +1256,10 @@ mod tests {
             db.advance(Step::Factor(name.clone()), &factor, 150),
             Ok(Reply::Signed(_))
         ));
-        assert!(db.advance(Step::Factor(name), &factor, 151).is_err());
+        assert!(matches!(
+            db.advance(Step::Factor(name), &factor, 151),
+            Ok(Reply::RetryCode(_))
+        ));
         // Another active account remains, so this one can be blocked.
         active(&mut db, "zed", "another long test password");
         db.administer(json!({"action":"disable","name":"ada"}), "t", 152)
