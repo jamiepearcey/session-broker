@@ -2018,6 +2018,67 @@ mod tests {
         assert_eq!(resolves(&l, &secret), None);
     }
 
+    async fn grant_snapshot(l: &Lane, tenant: &str) -> String {
+        let path = format!("/admin/user-grants?tenant={tenant}");
+        let res = l.router.clone().oneshot(req("GET", &path, Some(ADMIN_KEY), None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        res.headers()["etag"].to_str().unwrap().to_string()
+    }
+
+    async fn conditional(l: &Lane, method: &str, path: &str, body: Option<&str>, tag: Option<&str>, actor: &str) -> StatusCode {
+        let mut r = req(method, path, Some(ADMIN_KEY), body);
+        r.headers_mut().insert("x-admin-actor", actor.parse().unwrap());
+        if let Some(tag) = tag {
+            r.headers_mut().insert("if-match", tag.parse().unwrap());
+        }
+        l.router.clone().oneshot(r).await.unwrap().status()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_grants_order_competing_writes_and_audit_the_winner() {
+        let l = lane();
+        let collection = "/admin/user-grants";
+        let alice = "/admin/user-grants/alice/acme";
+        let bob = "/admin/user-grants/bob/acme";
+        for sub in ["alice", "bob"] {
+            let body = serde_json::json!({"sub":sub,"tenant":"acme","roles":["operator"],"indexes":["only"]});
+            assert_eq!(call(&l, "POST", collection, Some(body)).await.0, StatusCode::CREATED);
+        }
+        let tag = grant_snapshot(&l, "acme").await;
+        let unrelated = grant_snapshot(&l, "other").await;
+        assert_eq!(conditional(&l, "DELETE", bob, None, None, "alice").await, StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(conditional(&l, "DELETE", bob, None, Some(&unrelated), "alice").await, StatusCode::PRECONDITION_FAILED);
+        let (left, right) = tokio::join!(
+            conditional(&l, "DELETE", bob, None, Some(&tag), "alice"),
+            conditional(&l, "DELETE", alice, None, Some(&tag), "bob")
+        );
+        let (winner, removed) = if left == StatusCode::NO_CONTENT {
+            assert_eq!(right, StatusCode::PRECONDITION_FAILED);
+            ("alice", "bob")
+        } else {
+            assert_eq!(right, StatusCode::NO_CONTENT);
+            assert_eq!(left, StatusCode::PRECONDITION_FAILED);
+            ("bob", "alice")
+        };
+        let rows = repo::list_user_grants(&fresh(&l), Some("acme"), None).unwrap();
+        let active: Vec<_> = rows.iter().filter(|g| g.revoked_at.is_none()).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].sub, winner);
+        assert_eq!(active[0].indexes, ["only"]);
+        let audit = audit_rows(&l, crate::audit::action::USER_GRANT_REVOKED);
+        assert_eq!(audit.iter().filter(|r| r.row.outcome == "success" && r.row.actor_id.as_deref() == Some(winner)).count(), 1);
+        assert_eq!(audit.iter().filter(|r| r.row.reason.as_deref() == Some("stale_grant_revision")).count(), 1);
+        let next = grant_snapshot(&l, "acme").await;
+        assert_ne!(tag, next);
+        assert_eq!(grant_snapshot(&l, "other").await, unrelated);
+        let body = serde_json::json!({"sub":removed,"tenant":"acme","roles":["operator"],"indexes":["only"]}).to_string();
+        assert_eq!(conditional(&l, "POST", collection, Some(&body), Some(&tag), winner).await, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(conditional(&l, "POST", collection, Some(&body), Some(&next), winner).await, StatusCode::CREATED);
+        // Same clock tick, same grants, but no replay of the original revision.
+        assert_ne!(grant_snapshot(&l, "acme").await, tag);
+        assert_eq!(conditional(&l, "DELETE", bob, None, Some(&tag), "alice").await, StatusCode::PRECONDITION_FAILED);
+    }
+
     #[tokio::test]
     async fn user_grants_are_created_listed_revoked_and_can_be_granted_again() {
         let l = lane();

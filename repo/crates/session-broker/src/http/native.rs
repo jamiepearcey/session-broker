@@ -61,6 +61,22 @@ pub struct Native(
     Arc<std::sync::atomic::AtomicBool>,
     Arc<Admission>,
 );
+/// Keep native account mutations ordered with the associated grant decision.
+/// Call only on a blocking worker. The account audit is append-only.
+pub(super) fn with_account_revision<T>(
+    native: Option<&Native>,
+    run: impl FnOnce(i64) -> T,
+) -> Result<T> {
+    let Some(native) = native else {
+        return Ok(run(0));
+    };
+    let accounts = native.0.lock().map_err(|_| STORE)?;
+    let revision = accounts.db.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM account_audit WHERE action IN ('disable','enable','invited','activated')",
+        [], |row| row.get(0)).map_err(|_| STORE)?;
+    Ok(run(revision))
+}
+
 struct Accounts {
     db: Connection,
     web: Option<Webauthn>,

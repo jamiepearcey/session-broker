@@ -1387,6 +1387,18 @@ fn user_grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<UserGrantRow
     })())
 }
 
+/// Absent tenants have no grants and start at revision zero.
+pub fn grant_revision(conn: &Connection, tenant: &str) -> Result<i64, RepoError> {
+    Ok(conn
+        .query_row(
+            "SELECT grant_revision FROM tenant WHERE tenant_id=?1",
+            [tenant],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
 /// Every grant, newest first, optionally of one tenant and/or one subject.
 pub fn list_user_grants(
     conn: &Connection,

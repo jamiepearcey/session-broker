@@ -46,7 +46,8 @@ pub type DurabilityAck = mpsc::Sender<Result<(), String>>;
 
 /// The admin lane's ack: `Ok(true)` acted, `Ok(false)` there was nothing to act
 /// on (a 404, not a failure).
-pub type AdminAck = mpsc::Sender<Result<bool, String>>;
+/// A missing outcome means a conditional write lost its snapshot.
+pub type AdminAck = mpsc::Sender<Result<Option<bool>, String>>;
 
 /// What one batch produced: the transaction's result, the custody acks to
 /// settle, the admin acks to settle with their outcomes, and whether the writer
@@ -54,7 +55,7 @@ pub type AdminAck = mpsc::Sender<Result<bool, String>>;
 type BatchOutcome = (
     Result<(), RepoError>,
     Vec<DurabilityAck>,
-    Vec<(AdminAck, bool)>,
+    Vec<(AdminAck, Option<bool>)>,
     bool,
 );
 
@@ -237,7 +238,7 @@ pub enum Command {
     /// the change but not the record, or the record but not the change. That is
     /// why it rides this command rather than being a separate write — proximity
     /// in time is not the guarantee; atomicity is.
-    Admin(AdminWrite, Option<Box<AuditRow>>, AdminAck),
+    Admin(AdminWrite, Option<Box<AuditRow>>, Option<i64>, AdminAck),
     /// **Tier B** audit (ADR-0015): write-behind, batched, depth-bounded.
     ///
     /// `depth` is decremented once the row has been applied. The sink compares
@@ -367,6 +368,7 @@ impl WriterHandle {
                 // audit row per use would be the coalescing problem ADR-0015
                 // solves for token exchange, without the audit value.
                 None,
+                None,
                 ack_tx,
             ))
             .map_err(|_| "writer thread is gone".to_owned())
@@ -386,6 +388,7 @@ impl WriterHandle {
                     principal_id: principal_id.to_owned(),
                     now,
                 },
+                None,
                 None,
                 ack_tx,
             ))
@@ -443,9 +446,19 @@ impl WriterHandle {
         write: AdminWrite,
         audit: Option<AuditRow>,
     ) -> Result<bool, String> {
+        self.write_conditional(write, audit, None)?
+            .ok_or_else(|| "unexpected precondition".to_owned())
+    }
+
+    pub(crate) fn write_conditional(
+        &self,
+        write: AdminWrite,
+        audit: Option<AuditRow>,
+        revision: Option<i64>,
+    ) -> Result<Option<bool>, String> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.tx
-            .send(Command::Admin(write, audit.map(Box::new), ack_tx))
+            .send(Command::Admin(write, audit.map(Box::new), revision, ack_tx))
             .map_err(|_| "writer thread is gone".to_owned())?;
         ack_rx
             .recv()
@@ -628,7 +641,25 @@ fn apply_batch(conn: &Connection, batch: Vec<Command>) -> BatchOutcome {
                         );
                     }
                 }
-                Command::Admin(write, audit, ack) => {
+                Command::Admin(write, audit, revision, ack) => {
+                    if let Some(expected) = revision {
+                        let tenant = match &write {
+                            AdminWrite::InsertUserGrant { grant, .. } => &grant.tenant_id,
+                            AdminWrite::RevokeUserGrant { tenant_id, .. } => tenant_id,
+                            _ => {
+                                return Err(RepoError::Corrupt("invalid grant precondition".into()))
+                            }
+                        };
+                        if repo::grant_revision(&tx, tenant)? != expected {
+                            if let Some(mut row) = audit {
+                                row.outcome = "failure".into();
+                                row.reason = Some("stale_grant_revision".into());
+                                repo::insert_audit(&tx, &row)?;
+                            }
+                            admin_acks.push((ack, None));
+                            continue;
+                        }
+                    }
                     let unapplied_reason = write.unapplied_reason();
                     let outcome = match write {
                         AdminWrite::InsertApiKey {
@@ -735,7 +766,7 @@ fn apply_batch(conn: &Connection, batch: Vec<Command>) -> BatchOutcome {
                         }
                         repo::insert_audit(&tx, &row)?;
                     }
-                    admin_acks.push((ack, outcome));
+                    admin_acks.push((ack, Some(outcome)));
                 }
                 Command::Reseal => {
                     let all = repo::reseal_all(&tx)?;

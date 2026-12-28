@@ -22,11 +22,12 @@
 //! grants and its principals stop resolving; it is not re-enabled by being named
 //! again, only by `POST /admin/tenants/{tenant}/enable`.
 
+use crate::http::native::{with_account_revision, Native};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -862,26 +863,145 @@ pub(super) struct GrantFilter {
     sub: Option<String>,
 }
 
+fn grant_tag(tenant: &str, grants: i64, accounts: i64) -> String {
+    format!(r#""grants.{tenant}.{grants}.{accounts}""#)
+}
+
+fn stale() -> Box<Response> {
+    Box::new(refuse(
+        StatusCode::PRECONDITION_FAILED,
+        "stale_grant_revision",
+        "The grants or accounts changed. Review the current rights again.",
+    ))
+}
+
 pub(super) async fn list_user_grants(
     State(state): State<AdminState>,
     PeerAddr(peer): PeerAddr,
     headers: HeaderMap,
+    native: Option<Extension<Native>>,
     Query(filter): Query<GrantFilter>,
 ) -> Response {
     if let Err(response) = authorised(&state, &headers, peer.as_ref()) {
         return *response;
     }
-    match state
-        .reader
-        .with(|conn| repo::list_user_grants(conn, filter.tenant.as_deref(), filter.sub.as_deref()))
-    {
-        Ok(rows) => Json(
-            rows.into_iter()
-                .map(UserGrantView::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => store_failed("listing user grants failed", e),
+    let read = tokio::task::spawn_blocking(move || {
+        with_account_revision(native.as_deref(), |accounts| {
+            state.reader.with(|conn| -> Result<_, repo::RepoError> {
+                let tx = conn.unchecked_transaction()?;
+                let rows =
+                    repo::list_user_grants(&tx, filter.tenant.as_deref(), filter.sub.as_deref())?;
+                let tag = match filter.tenant.as_deref().filter(|t| is_slug(t)) {
+                    Some(tenant) => Some(grant_tag(
+                        tenant,
+                        repo::grant_revision(&tx, tenant)?,
+                        accounts,
+                    )),
+                    None => None,
+                };
+                tx.commit()?;
+                Ok((rows, tag))
+            })
+        })
+    })
+    .await;
+    match read {
+        Ok(Ok(Ok((rows, tag)))) => {
+            let mut response = Json(
+                rows.into_iter()
+                    .map(UserGrantView::from)
+                    .collect::<Vec<_>>(),
+            )
+            .into_response();
+            if let Some(tag) = tag {
+                let Ok(value) = tag.parse() else {
+                    return store_failed("invalid grant revision", "invalid tenant");
+                };
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::ETAG, value);
+            }
+            response
+        }
+        Ok(Ok(Err(e))) => store_failed("listing user grants failed", e),
+        _ => store_failed("listing user grants failed", "account snapshot unavailable"),
+    }
+}
+
+// A delegated grant change must carry the snapshot used to authorise it.
+// Direct administrative provisioning without an actor remains compatible.
+async fn apply_grant(
+    state: &AdminState,
+    headers: &HeaderMap,
+    native: Option<Extension<Native>>,
+    tenant: &str,
+    write: AdminWrite,
+    event: Event,
+) -> Result<bool, Box<Response>> {
+    let mut actors = headers.get_all("x-admin-actor").iter();
+    let actor = actors.next();
+    let mut tags = headers.get_all("if-match").iter();
+    let tag = tags.next();
+    if actors.next().is_some() || tags.next().is_some() {
+        return Err(Box::new(bad(
+            "invalid_precondition",
+            "Supply one actor and one grant revision.",
+        )));
+    }
+    if tag.is_none() && actor.is_none() {
+        return apply(state, write, event);
+    }
+    let Some(actor) = actor
+        .and_then(|h| h.to_str().ok())
+        .filter(|v| (1..=512).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_graphic()))
+    else {
+        return Err(Box::new(bad(
+            "invalid_actor",
+            "A conditional grant change requires its administrator.",
+        )));
+    };
+    let Some(tag) = tag else {
+        return Err(Box::new(refuse(
+            StatusCode::PRECONDITION_REQUIRED,
+            "grant_revision_required",
+            "Read the tenant grant revision first.",
+        )));
+    };
+    let prefix = format!(r#""grants.{tenant}."#);
+    let raw = tag.to_str().map_err(|_| stale())?;
+    let revision: i64 = raw
+        .strip_prefix(&prefix)
+        .and_then(|v| v.split('.').next())
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &i64| *v >= 0)
+        .ok_or_else(stale)?;
+    let raw = raw.to_owned();
+    let tenant = tenant.to_owned();
+    let audit = state
+        .audit
+        .as_ref()
+        .map(|sink| sink.transactional(event.actor_id(actor)));
+    let writer = state.writer.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        with_account_revision(native.as_deref(), |accounts| {
+            if raw != grant_tag(&tenant, revision, accounts) {
+                return Ok(None);
+            }
+            writer.write_conditional(write, audit, Some(revision))
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(Ok(outcome))) => outcome.ok_or_else(stale),
+        _ => {
+            if let Some(sink) = &state.audit {
+                sink.note_transactional_failure();
+            }
+            Err(Box::new(store_failed(
+                "grant change failed",
+                "grant writer unavailable",
+            )))
+        }
     }
 }
 
@@ -901,6 +1021,7 @@ pub(super) async fn create_user_grant(
     State(state): State<AdminState>,
     PeerAddr(peer): PeerAddr,
     headers: HeaderMap,
+    native: Option<Extension<Native>>,
     body: Bytes,
 ) -> Response {
     if let Err(response) = authorised(&state, &headers, peer.as_ref()) {
@@ -957,8 +1078,11 @@ pub(super) async fn create_user_grant(
         revoked_at: None,
         live: true,
     };
-    let created = apply(
+    let created = apply_grant(
         &state,
+        &headers,
+        native,
+        &tenant,
         AdminWrite::InsertUserGrant {
             grant: repo::NewUserGrant {
                 sub: request.sub,
@@ -970,7 +1094,8 @@ pub(super) async fn create_user_grant(
             now,
         },
         event,
-    );
+    )
+    .await;
     match created {
         Ok(true) => {
             tracing::info!(tenant = %tenant, "admin: user grant created");
@@ -1003,6 +1128,7 @@ pub(super) async fn revoke_user_grant(
     State(state): State<AdminState>,
     PeerAddr(peer): PeerAddr,
     headers: HeaderMap,
+    native: Option<Extension<Native>>,
     Path((sub, tenant)): Path<(String, String)>,
 ) -> Response {
     if let Err(response) = authorised(&state, &headers, peer.as_ref()) {
@@ -1012,15 +1138,20 @@ pub(super) async fn revoke_user_grant(
     let event = admin_event(action::USER_GRANT_REVOKED, now)
         .subject(sub.clone())
         .detail(serde_json::json!({ "tenant": tenant }));
-    match apply(
+    match apply_grant(
         &state,
+        &headers,
+        native,
+        &tenant,
         AdminWrite::RevokeUserGrant {
             sub,
             tenant_id: tenant.clone(),
             now,
         },
         event,
-    ) {
+    )
+    .await
+    {
         Ok(true) => {
             tracing::info!(tenant = %tenant, "admin: user grant revoked");
             StatusCode::NO_CONTENT.into_response()
