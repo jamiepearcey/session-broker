@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quant Workbench · Passkeys</title>
+<style>
+:root{color-scheme:dark;font:15px/1.5 system-ui;background:#101114;color:#f2f3f6}
+body{max-width:25rem;margin:12vh auto;padding:1.6rem}
+h1{font-size:1.4rem}p,small{color:#b9bdc8}label,input,button{display:block;width:100%;box-sizing:border-box}
+input,button{font:inherit;border:1px solid #444550;border-radius:4px;padding:.6rem .8rem;margin:.3rem 0 1rem}
+button{cursor:pointer;background:#6854ad;color:white;font-weight:600}button:disabled{opacity:.6}
+[hidden]{display:none}#error{color:#ff897d}
+</style>
+<main>
+<small>SigBream · Quant Workbench</small>
+<h1>Sign in with a passkey</h1>
+<p id="hint">Continue only if you started this sign-in from Workbench on this computer.</p>
+<form id="login" method="post">
+<label>Username<input id="user" autocomplete="username" required></label>
+<label hidden id="pw">Password<input type="password" id="password" autocomplete="current-password"></label>
+<label hidden id="otp">Authenticator code<input id="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}"></label>
+<button id="submit">Use passkey</button>
+</form>
+<p role="alert" id="error"></p>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const byId = id => document.getElementById(id);
+const query = new URLSearchParams(location.search);
+const attempt = query.get('attempt');
+const add = query.get('mode') === 'add';
+const button = byId('submit');
+if (add) {
+  document.querySelector('h1').textContent = 'Add a Workbench passkey';
+  byId('pw').hidden = false;
+  byId('password').required = true;
+  button.textContent = 'Verify account';
+}
+const post = async (path, values) => {
+  const response = await fetch('/auth/native' + path, {method:'POST', redirect:'error',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify(values)});
+  if (!response.ok) throw Error('Sign-in failed. Return to Workbench and try again.');
+  return response.json();
+};
+let nonce;
+byId('login').onsubmit = async event => {
+  event.preventDefault();
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    if (!window.PublicKeyCredential || !PublicKeyCredential.parseRequestOptionsFromJSON || !PublicKeyCredential.parseCreationOptionsFromJSON)
+      throw Error('This browser cannot use passkeys. Return to Workbench to sign in with your password.');
+    const send = (action, fields={}) => post('', {action, name:byId('user').value.trim(), nonce, ...fields});
+    let result;
+    if (!nonce) {
+      nonce = (await post('/start', {attempt})).nonce;
+      const password = byId('password').value;
+      byId('password').value = '';
+      result = add ? await send('password', {password, manage:true}) : await send('passkey');
+    } else {
+      result = await send('factor', {code:byId('code').value, manage:true});
+      byId('code').value = '';
+    }
+    if (add && result.step === 'factor') {
+      byId('user').readOnly = true;
+      byId('pw').hidden = true;
+      byId('password').required = false;
+      byId('otp').hidden = false;
+      byId('code').required = true;
+      byId('code').focus();
+      button.textContent = 'Verify and add passkey';
+      button.disabled = false;
+      return;
+    }
+    if (add && result.step === 'manage') result = await send('add');
+    if (add && result.step === 'register') {
+      const key = await navigator.credentials.create({publicKey:PublicKeyCredential.parseCreationOptionsFromJSON(result.options.publicKey)});
+      result = await send('register', {credential:key.toJSON()});
+      if (result.step === 'manage') result = await send('continue');
+    } else if (!add && result.step === 'assert') {
+      const key = await navigator.credentials.get({publicKey:PublicKeyCredential.parseRequestOptionsFromJSON(result.options.publicKey)});
+      result = await send('assert', {credential:key.toJSON()});
+    }
+    if (result.step !== 'done') throw Error('Finish account setup in Workbench first.');
+    location.replace('/auth/desktop?attempt=' + encodeURIComponent(attempt));
+  } catch (error) {
+    byId('login').reset();
+    byId('error').textContent = error instanceof DOMException ? 'Passkey cancelled or unavailable. Return to Workbench.' : error.message;
+  }
+};
+</script></html>

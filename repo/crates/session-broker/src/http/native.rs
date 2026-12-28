@@ -395,6 +395,31 @@ fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
             == Some(state.config.origin.as_str())
 }
 
+/// Packaged webviews have no WebAuthn origin. Keep the ceremony on the broker's
+/// own loopback origin, with the same native transaction and desktop handoff.
+pub(super) async fn passkey_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let attempt = query.get("attempt").map(String::as_str).unwrap_or_default();
+    if !state.config.origin.starts_with("http://localhost:")
+        || state.config.origin != format!("http://{host}")
+        || super::desktop::attempt_of(Some(&format!("/auth/desktop?attempt={attempt}"))).is_none()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let nonce = random_id();
+    let policy = format!("default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'");
+    let html = include_str!("passkey.html").replace("__NONCE__", &nonce);
+    ([
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CONTENT_SECURITY_POLICY, policy.as_str()),
+    ], axum::response::Html(html)).into_response()
+}
+
 // Workbench owns the entire screen. Only a one-use transaction cookie and a
 // binding nonce travel over this API. The desktop sidecar holds both privately.
 pub(super) async fn start(
@@ -832,6 +857,10 @@ mod tests {
         _writer: Writer,
     }
     fn stack(burst: Option<u32>) -> Stack {
+        stack_at(burst, ORIGIN)
+    }
+
+    fn stack_at(burst: Option<u32>, origin: &str) -> Stack {
         let path = std::env::temp_dir().join(format!(
             "session-broker-native-{}-{}.sqlite3",
             std::process::id(),
@@ -863,7 +892,7 @@ mod tests {
         let state = AppState {
             sessions: sessions.clone(),
             clock: clock.clone(),
-            config: Arc::new(super::super::HttpConfig::new(ORIGIN, &policy).unwrap()),
+            config: Arc::new(super::super::HttpConfig::new(origin, &policy).unwrap()),
             custody: None,
             audit: Some(audit.clone()),
             metrics: metrics.clone(),
@@ -948,6 +977,33 @@ mod tests {
         assert_eq!(db.open("a", None, 100).err(), Some(BUSY));
         assert!(db.open("b", None, 100).is_ok(), "one source's open sign-ins leave room for others");
         assert!(db.open("a", None, 401).is_ok(), "expired sign-ins are no longer held");
+    }
+
+    #[tokio::test]
+    async fn desktop_passkey_page_requires_the_configured_localhost_and_a_valid_attempt() {
+        let local = stack_at(None, "http://localhost:21000");
+        let hosted = stack(None);
+        let attempt = "a".repeat(43);
+        for (stack, host, id, expected) in [
+            (&local, "localhost:21000", attempt.as_str(), StatusCode::OK),
+            (&local, "localhost:21000", "short", StatusCode::BAD_REQUEST),
+            (&local, "localhost:21001", &attempt, StatusCode::BAD_REQUEST),
+            (&hosted, "app.example.com", &attempt, StatusCode::BAD_REQUEST),
+        ] {
+            let request = Request::builder()
+                .uri(format!("/auth/desktop-passkey?attempt={id}"))
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let response = stack.public.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let policy = response.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+                assert!(policy.contains("frame-ancestors 'none'"));
+                assert!(policy.contains("script-src 'nonce-"));
+            }
+        }
     }
 
     #[tokio::test]

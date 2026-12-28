@@ -49,3 +49,12 @@ No public signup, password-reset-by-email or account recovery bypass is provided
 
 The wait after failed sign-ins is at most five minutes, holds back guesses only, never a passkey, and ends when an administrator allows
 the account again: a longer one would let anybody who reaches the port keep a person out.
+
+## 2026-12-28 · Desktop passkeys
+
+The packaged Workbench webview has no WebAuthn relying-party origin. The system browser opens
+`/auth/desktop-passkey` on the broker's configured HTTP localhost origin, for a desktop attempt.
+The page accepts a username for sign-in. Registration begins with the existing password and
+factor checks. Both use the native nonce and transaction cookie and the existing verified
+desktop handoff. The page never receives the desktop verifier or a bearer token. It serves
+no third-party assets, cannot be framed, and is unavailable on hosted origins.

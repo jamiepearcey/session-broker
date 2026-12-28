@@ -262,6 +262,7 @@ pub fn router(state: AppState) -> Router {
             post(session::post_refresh).get(session::get_refresh),
         )
         .route("/logout", post(session::post_logout))
+        .route("/auth/desktop-passkey", get(native::passkey_page))
         .route("/auth/native/start", post(native::start))
         .route("/auth/native", post(native::submit))
         .route("/auth/providers", get(auth::providers))
