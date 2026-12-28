@@ -41,6 +41,7 @@ use crate::telemetry::{LogControl, Metrics};
 
 mod handoff;
 mod identity;
+pub(super) use identity::grant_tag;
 mod providers;
 
 #[derive(Clone)]

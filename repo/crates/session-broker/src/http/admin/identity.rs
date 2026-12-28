@@ -863,7 +863,7 @@ pub(super) struct GrantFilter {
     sub: Option<String>,
 }
 
-fn grant_tag(tenant: &str, grants: i64, accounts: i64) -> String {
+pub(crate) fn grant_tag(tenant: &str, grants: i64, accounts: i64) -> String {
     format!(r#""grants.{tenant}.{grants}.{accounts}""#)
 }
 
