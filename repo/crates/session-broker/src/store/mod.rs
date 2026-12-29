@@ -24,7 +24,7 @@ pub mod writer;
 
 /// Schema version this binary knows how to reach. Bump this and append to
 /// [`MIGRATIONS`] together — the two must stay the same length.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Forward-only migration steps, applied in order inside one transaction at
 /// boot. `store::migrate` tracks how far a given database file has already
@@ -228,6 +228,23 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE custody ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'default';
     ALTER TABLE session ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'default';
     CREATE INDEX custody_provider ON custody(provider_id, sub);
+    "#,
+    // v7: grant snapshot generation. All writers, including legacy operator
+    // commands and revivals within one second, invalidate outstanding reads.
+    r#"
+    ALTER TABLE tenant ADD COLUMN grant_revision INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER grant_created AFTER INSERT ON user_grant BEGIN
+      UPDATE tenant SET grant_revision=grant_revision+1 WHERE tenant_id=NEW.tenant_id;
+    END;
+    CREATE TRIGGER grant_changed AFTER UPDATE ON user_grant BEGIN
+      UPDATE tenant SET grant_revision=grant_revision+1 WHERE tenant_id=NEW.tenant_id;
+    END;
+    CREATE TRIGGER grant_removed AFTER DELETE ON user_grant BEGIN
+      UPDATE tenant SET grant_revision=grant_revision+1 WHERE tenant_id=OLD.tenant_id;
+    END;
+    CREATE TRIGGER tenant_state_changed AFTER UPDATE OF disabled_at ON tenant BEGIN
+      UPDATE tenant SET grant_revision=grant_revision+1 WHERE tenant_id=NEW.tenant_id;
+    END;
     "#,
 ];
 

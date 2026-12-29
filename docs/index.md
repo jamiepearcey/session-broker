@@ -14,6 +14,8 @@ Read these files before making changes:
 
 ## Decisions
 
+- [ADR-0021 · Conditional grant changes](decisions/ADR-0021-conditional-grants.md)
+
 - [ADR-0020 · Invite-only native accounts](decisions/ADR-0020-native-accounts.md)
 
 - [ADR-0001: Session broker, not IdP — scope boundary and non-goals](decisions/ADR-0001-scope-boundary-and-non-goals.md)

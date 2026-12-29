@@ -6,6 +6,8 @@ Milestones are defined in
 
 ## In progress
 
+- [x] Add tenant grant preconditions and exercise competing withdrawals (ADR-0021, private I2).
+
 - [x] Native account JSON ceremonies and invite administration for Workbench (ADR-0020).
 - [ ] Verify the signed application domain and physical platform authenticator before macOS passkey rollout.
 

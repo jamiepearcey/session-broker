@@ -61,6 +61,25 @@ pub struct Native(
     Arc<std::sync::atomic::AtomicBool>,
     Arc<Admission>,
 );
+/// Keep native account mutations ordered with the associated grant decision.
+/// Call only on a blocking worker. The account audit is append-only.
+pub(super) fn with_account_revision<T>(
+    native: Option<&Native>,
+    run: impl FnOnce(i64) -> T,
+) -> Result<T> {
+    let Some(native) = native else {
+        return Ok(run(0));
+    };
+    let accounts = native.0.lock().map_err(|_| STORE)?;
+    Ok(run(account_revision(&accounts)?))
+}
+
+fn account_revision(accounts: &Accounts) -> Result<i64> {
+    accounts.db.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM account_audit WHERE action IN ('disable','enable','invited','activated')",
+        [], |row| row.get(0)).map_err(|_| STORE)
+}
+
 struct Accounts {
     db: Connection,
     web: Option<Webauthn>,
@@ -358,11 +377,39 @@ pub(super) async fn admin_route(
         .filter(|s| (1..=512).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_graphic()))
         .unwrap_or(admin::ADMIN_ACTOR)
         .to_owned();
+    // The key-only operator may still bootstrap a root. A delegated
+    // disable can remove the last current administrator.
+    if headers.contains_key("x-admin-actor") && field(&v, "action") == "disable"
+        && !headers.contains_key(header::IF_MATCH)
+    {
+        return StatusCode::PRECONDITION_REQUIRED.into_response();
+    }
+    let mut tags = headers.get_all(header::IF_MATCH).iter();
+    let condition = if let Some(raw) = tags.next() {
+        if tags.next().is_some() || headers.get_all("x-admin-actor").iter().count() != 1
+            || actor == admin::ADMIN_ACTOR
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Ok(tag) = raw.to_str() else { return StatusCode::BAD_REQUEST.into_response() };
+        let Some(tenant) = tag.strip_prefix("\"grants.").and_then(|v| v.split_once('.')).map(|p| p.0)
+        else { return StatusCode::PRECONDITION_FAILED.into_response() };
+        Some((tenant.to_owned(), tag.to_owned()))
+    } else {
+        None
+    };
     let clock = state.clock.now();
     let now = clock.secs();
     let sessions = state.sessions.clone();
     match tokio::task::spawn_blocking(move || {
         let mut db = native.0.lock().map_err(|_| STORE)?;
+        if let Some((tenant, tag)) = condition {
+            let grants = state.reader.with(|conn| crate::store::repo::grant_revision(conn, &tenant))
+                .map_err(|_| STORE)?;
+            if tag != admin::grant_tag(&tenant, grants, account_revision(&db)?) {
+                return Ok(None);
+            }
+        }
         let list = db.administer(v, &actor, now);
         for (sub, reason) in db.ends.drain(..) {
             sessions.tombstone_by_subject(&sub, clock, reason);
@@ -374,11 +421,12 @@ pub(super) async fn admin_route(
                 .is_some_and(|rows| rows.iter().any(|r| r["disabled"] == false)),
             std::sync::atomic::Ordering::Release,
         );
-        Ok(list)
+        Ok(Some(list))
     })
     .await
     {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(Some(v))) => Json(v).into_response(),
+        Ok(Ok(None)) => StatusCode::PRECONDITION_FAILED.into_response(),
         Ok(Err(e)) => error(e),
         Err(_) => error(STORE),
     }
@@ -1131,6 +1179,37 @@ mod tests {
         db.administer(json!({"action":"disable","name":"ada"}), "t", 105)
             .unwrap();
         assert!(db.administer(json!({"action":"disable","name":"bob"}), "t", 106).is_err());
+    }
+
+    #[tokio::test]
+    async fn two_delegated_disables_cannot_both_use_one_grant_snapshot() {
+        let stack = stack(None);
+        {
+            let mut db = stack.native.0.lock().unwrap();
+            for name in ["ada", "bob", "ordinary"] {
+                active(&mut db, name, "another long test password");
+            }
+        }
+        let request = Request::builder().uri("/admin/user-grants?tenant=demo")
+            .header("authorization", format!("Bearer {ADMIN_KEY}")).body(Body::empty()).unwrap();
+        let response = stack.admin.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let revision = response.headers()[header::ETAG].clone();
+        let disable = |actor: &str, target: &str| {
+            let request = Request::builder().method("POST").uri("/admin/accounts")
+                .header("authorization", format!("Bearer {ADMIN_KEY}"))
+                .header("x-admin-actor", actor).header(header::IF_MATCH, revision.clone())
+                .body(Body::from(json!({"action":"disable","name":target}).to_string())).unwrap();
+            stack.admin.clone().oneshot(request)
+        };
+        assert_eq!(stack.account(Some("bob"), json!({"action":"disable","name":"ada"})).await.status(),
+            StatusCode::PRECONDITION_REQUIRED);
+        let (a, b) = tokio::join!(disable("bob", "ada"), disable("ada", "bob"));
+        let mut status = [a.unwrap().status(), b.unwrap().status()];
+        status.sort();
+        assert_eq!(status, [StatusCode::OK, StatusCode::PRECONDITION_FAILED]);
+        let db = stack.native.0.lock().unwrap();
+        assert_ne!(db.load("ada").unwrap().unwrap().disabled, db.load("bob").unwrap().unwrap().disabled);
     }
 
     #[tokio::test]

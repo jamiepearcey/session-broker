@@ -1,0 +1,13 @@
+# ADR-0021 Conditional grant changes
+
+Private implementation, 2026-12-28. A delegated administration client can authenticate two administrators against the same tenant and then revoke both before learning of either change. Each individual HTTP operation previously succeeded.
+
+GET /admin/user-grants?tenant=acme returns an ETag for that tenant's grant collection. It is an opaque revision, never a permission. The trusted connector reads it, establishes the current administrator again and supplies both If-Match and X-Admin-Actor on POST or DELETE. A missing tag on a delegated request gives 428. A conflicting revision gives 412. Discard the earlier decision and confirmation on conflict. Operator bootstrap with the internal key and neither header still works. The browser receives no key and chooses neither header.
+
+Schema v7 adds a per-tenant grant counter. SQLite triggers advance it on inserts, updates, deletes and tenant disable or enable. The writer compares it inside the mutation transaction, including earlier commands in that batch. Successful mutations commit with the named administrative audit row. A stale writer command has no grant effect and records failure. Reads capture rows and revision in one snapshot. The account audit sequence covers invitation, activation, enable and disable in the separate native store. A native account lock orders that check with the writer acknowledgement. A failed read or unavailable writer refuses the operation. Refresh and sign-in tokens do not carry the revision.
+
+Broker revision checks order writes. Policy remains with the verified connector and entitlement service. The broker cannot infer which application-specific roles confer administration. Operator calls, concurrent account commands and separate engine entitlement changes require their own policy decisions. This is not a distributed transaction. No live migration was performed. Restore the stopped pre-migration fixture for rollback.
+
+### Account writes
+
+The same tenant grant tag also conditions POST /admin/accounts. Delegated disables require it. The connector sends it for invitations and enables too. While holding the native account lock the broker reads the grant counter, compares both counters and applies the exact account command. A stale snapshot returns 412 before the account, audit or session map changes. A delegated disable without a tag returns 428. The internal key holder remains responsible for verifying the subject, tenant and administrator. This orders delegated calls within the broker. Separately administered engine entitlements still require fresh checks.
