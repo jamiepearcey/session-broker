@@ -14,6 +14,8 @@ Read these files before making changes:
 
 ## Decisions
 
+- [ADR-0022 · Native password reset](decisions/ADR-0022-native-password-reset.md)
+
 - [ADR-0021 · Conditional grant changes](decisions/ADR-0021-conditional-grants.md)
 
 - [ADR-0020 · Invite-only native accounts](decisions/ADR-0020-native-accounts.md)

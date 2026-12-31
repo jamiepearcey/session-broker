@@ -42,6 +42,9 @@ const DENIED: &str = "Check your sign-in details and try again.";
 const BUSY: &str = "Sign-in is busy. Try again shortly.";
 const EXPIRED: &str = "This request expired. Restart sign-in.";
 const STORE: &str = "Account storage unavailable.";
+const NO_FACTOR: &str = "This account has no authenticator. Ask an administrator of this installation.";
+/// How long an offered password reset can be used, in seconds (ADR-0022).
+const RESET_LIFE: i64 = 600;
 /// The longest wait after failures, in seconds.
 const MAX_WAIT: i64 = 300;
 /// Sign-in requests admitted at once from one source, and in all. Admitted requests wait their turn for the
@@ -141,6 +144,16 @@ enum Step {
     Manage(String),
     Register(String, PasskeyRegistration),
     Setup(String, Vec<u8>),
+    /// A password reset waiting for the authenticator code (ADR-0022).
+    Reset(String, Pending),
+    /// A password reset waiting for a passkey, for an account without an authenticator.
+    ResetKey(String, Pending, PasskeyAuthentication),
+}
+/// A reset whose one-time value was accepted: the new password's hash, and the stored hash of the value it
+/// answered, so that a replaced or used reset cannot be finished.
+struct Pending {
+    password: String,
+    offer: String,
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Account {
@@ -156,6 +169,23 @@ struct Account {
     retry: i64,
     required: bool,
     disabled: bool,
+    /// Hash of an offered one-time reset value, and when it stops working. Absent in older rows.
+    #[serde(default)]
+    reset: String,
+    #[serde(default)]
+    reset_expires: i64,
+}
+impl Account {
+    /// Whether the reset that stored `offer` can still be finished.
+    fn resettable(&self, offer: &str, now: i64) -> bool {
+        !self.reset.is_empty() && self.reset == offer && self.reset_expires > now
+    }
+    /// Sets the password a finished reset carried. The reset works once.
+    fn finish_reset(&mut self, pending: Pending) {
+        self.password = pending.password;
+        self.reset.clear();
+        self.reset_expires = 0;
+    }
 }
 fn hash(password: &str) -> Result<String> {
     let mut salt = [0; 16];
@@ -292,6 +322,23 @@ impl Accounts {
                             .push((a.id.clone(), crate::session::KillReason::AdminRevoked));
                     }
                 }
+                "reset" => {
+                    let code = field(&v, "code");
+                    if code.len() != 64 || !code.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        return Err("Invalid reset.");
+                    }
+                    let mut a = prior.ok_or("Unknown account.")?;
+                    if a.password.is_empty() || a.disabled {
+                        return Err("That account is not active.");
+                    }
+                    if a.totp.is_empty() && a.keys.is_empty() {
+                        return Err(NO_FACTOR);
+                    }
+                    // The password stays: a reset that is never finished changes nothing.
+                    a.reset = hash(code)?;
+                    a.reset_expires = now + RESET_LIFE;
+                    self.save(&a, "reset_offered", actor, now)?;
+                }
                 _ => return Err("Unknown account action."),
             }
         }
@@ -305,7 +352,7 @@ impl Accounts {
             .map_err(|_| STORE)?
         {
             let a: Account = serde_json::from_str(&row.map_err(|_| STORE)?).map_err(|_| STORE)?;
-            list.push(json!({"name":a.name,"sub":a.id,"pending":a.password.is_empty(),"disabled":a.disabled,"required":a.required,"totp":!a.totp.is_empty(),"passkeys":a.keys.len()}));
+            list.push(json!({"name":a.name,"sub":a.id,"pending":a.password.is_empty(),"disabled":a.disabled,"required":a.required,"totp":!a.totp.is_empty(),"passkeys":a.keys.len(),"reset":!a.reset.is_empty() && a.reset_expires > now}));
         }
         Ok(json!({"accounts":list,"passkeys":self.web.is_some()}))
     }
@@ -548,7 +595,9 @@ fn code_step(secret: Vec<u8>, name: &str, code: &str, now: i64, last: i64) -> Re
 fn guessable(step: &Step, action: &str) -> bool {
     matches!(
         (step, action),
-        (Step::Start, "password" | "activate") | (Step::Factor(_), _) | (Step::Setup(..), "confirm")
+        (Step::Start, "password" | "activate" | "reset")
+            | (Step::Factor(_) | Step::Reset(..), _)
+            | (Step::Setup(..), "confirm")
     )
 }
 fn check_password(p: &str) -> Result<()> {
@@ -566,6 +615,8 @@ fn step_name(step: &Step, v: &Value) -> String {
         | Step::Register(n, _)
         | Step::Manage(n)
         | Step::Setup(n, _)
+        | Step::Reset(n, _)
+        | Step::ResetKey(n, ..)
         | Step::Factor(n) => n.clone(),
     }
 }
@@ -580,7 +631,7 @@ impl Accounts {
         // Every refusal of a password costs one hash, so its time does not tell an unknown, blocked,
         // locked or not yet activated account from a wrong password.
         let refuse = || {
-            if action == "password" || action == "activate" {
+            if matches!(action, "password" | "activate" | "reset") {
                 verify(&self.dummy, password);
             }
             Err(DENIED)
@@ -630,6 +681,58 @@ impl Accounts {
                     retry_code = Some(Step::Factor(name.clone()));
                     false
                 }
+            }
+            (Step::Start, "reset")
+                if !a.password.is_empty() && !a.reset.is_empty() && a.reset_expires > now =>
+            {
+                if verify(&a.reset, code) {
+                    check_password(password)?;
+                    let pending = Pending { password: hash(password)?, offer: a.reset.clone() };
+                    // The password changes only after the second factor below is accepted.
+                    if !a.totp.is_empty() {
+                        return Ok(Reply::Next(Step::Reset(name, pending), json!({"step":"factor"})));
+                    }
+                    if a.keys.is_empty() {
+                        return Err(NO_FACTOR);
+                    }
+                    let (options, state) = web()?
+                        .start_passkey_authentication(&a.keys)
+                        .map_err(|_| DENIED)?;
+                    return Ok(Reply::Next(
+                        Step::ResetKey(name, pending, state),
+                        json!({"step":"assert","options":options}),
+                    ));
+                }
+                false
+            }
+            (Step::Reset(_, pending), "factor") if a.resettable(&pending.offer, now) => {
+                let secret = crypto::open(&a.totp, a.id.as_bytes()).map_err(|_| STORE)?;
+                if let Some(at) = code_step(secret, &name, code, now, a.last)? {
+                    a.last = at;
+                    a.finish_reset(pending);
+                    change = "password_reset";
+                    true
+                } else {
+                    retry_code = Some(Step::Reset(name.clone(), pending));
+                    false
+                }
+            }
+            (Step::ResetKey(_, pending, state), "assert") if a.resettable(&pending.offer, now) => {
+                let assertion =
+                    serde_json::from_value(v["credential"].clone()).map_err(|_| DENIED)?;
+                let proven = web()?
+                    .finish_passkey_authentication(&assertion, &state)
+                    .is_ok_and(|result| {
+                        result.user_verified()
+                            && a.keys
+                                .iter_mut()
+                                .any(|k| k.update_credential(&result).is_some())
+                    });
+                if proven {
+                    a.finish_reset(pending);
+                    change = "password_reset";
+                }
+                proven
             }
             (Step::Start, "passkey") if !a.keys.is_empty() => {
                 let (options, state) = web()?
@@ -722,7 +825,7 @@ impl Accounts {
         self.save(&a, change, &actor, now)?;
         if matches!(
             change,
-            "password_changed" | "passkeys_removed" | "authenticator_removed"
+            "password_changed" | "password_reset" | "passkeys_removed" | "authenticator_removed"
         ) {
             // A session opened with the old credentials ends with them.
             self.ends
@@ -736,11 +839,17 @@ impl Accounts {
                 | Step::Register(n, _)
                 | Step::Manage(n)
                 | Step::Setup(n, _)
+                | Step::Reset(n, _)
+                | Step::ResetKey(n, ..)
                 | Step::Factor(n) => n != &name,
             });
         }
         if a.required && a.totp.is_empty() {
             return Self::setup(name);
+        }
+        if change == "password_reset" {
+            // The reset is the sign-in: both the one-time value and the second factor were just proven.
+            return Ok(Reply::Signed(a.id));
         }
         if change != "signed_in" || v["manage"] == true {
             return Ok(Reply::Next(
@@ -1406,5 +1515,227 @@ mod tests {
                 .unwrap();
         }
         assert!(db.load("cy").unwrap().unwrap().required);
+    }
+
+    /// Gives `name` an authenticator; returns its secret.
+    fn with_totp(db: &mut Accounts, name: &str) -> Vec<u8> {
+        let secret = vec![9; 20];
+        let mut a = db.load(name).unwrap().unwrap();
+        a.totp = crypto::seal(&secret, a.id.as_bytes());
+        db.save(&a, "authenticator_added", "t", 102).unwrap();
+        secret
+    }
+    fn audit(db: &Accounts) -> Vec<(String, String)> {
+        let mut q = db.db.prepare("SELECT action, actor FROM account_audit ORDER BY rowid").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+    }
+    const OLD: &str = "a long test password";
+    const NEW: &str = "a new long test password";
+    fn offer(name: &str, code: &str) -> Value {
+        json!({"action":"reset","name":name,"code":code})
+    }
+    fn reset(name: &str, code: &str, password: &str) -> Value {
+        json!({"action":"reset","name":name,"code":code,"password":password})
+    }
+    fn login(name: &str, password: &str) -> Value {
+        json!({"action":"password","name":name,"password":password})
+    }
+
+    #[test]
+    fn a_reset_changes_the_password_only_after_the_authenticator_code_and_works_once() {
+        let mut db = accounts();
+        let sub = active(&mut db, "ada", OLD);
+        let secret = with_totp(&mut db, "ada");
+        let code = "1".repeat(64);
+        let generator = totp(secret, "ada").unwrap();
+        let listing = db.administer(offer("Ada", &code), "platform:acme:native|boss", 200).unwrap();
+        assert!(!listing.to_string().contains(&code));
+        assert_eq!(listing["accounts"][0]["reset"], true);
+        let stored = db.load("ada").unwrap().unwrap();
+        assert!(verify(&stored.password, OLD), "offering a reset leaves the password");
+        assert_eq!(stored.reset_expires, 800);
+        assert!(
+            matches!(db.advance(Step::Start, &login("ada", OLD), 201), Ok(Reply::Next(Step::Factor(_), _))),
+            "the password still works while a reset is pending"
+        );
+
+        assert_eq!(db.advance(Step::Start, &reset("ada", &"2".repeat(64), NEW), 210).err(), Some(DENIED));
+        assert!(db.advance(Step::Start, &reset("ada", &code, "short"), 211).is_err());
+        let Reply::Next(Step::Reset(name, pending), answer) =
+            db.advance(Step::Start, &reset("ada", &code, NEW), 212).unwrap()
+        else {
+            panic!("no password change before the authenticator code")
+        };
+        assert_eq!(answer, json!({"step":"factor"}));
+        assert!(verify(&db.load("ada").unwrap().unwrap().password, OLD));
+
+        let Reply::RetryCode(Step::Reset(name, pending)) = db
+            .advance(Step::Reset(name, pending), &json!({"action":"factor","code":"000000"}), 213)
+            .unwrap()
+        else {
+            panic!("a wrong code can be corrected")
+        };
+        let after_wrong = db.load("ada").unwrap().unwrap();
+        assert!(verify(&after_wrong.password, OLD), "a wrong code leaves the old password");
+        assert!(after_wrong.resettable(&pending.offer, 214), "and the reset pending");
+        assert!(db.ends.is_empty());
+
+        // Another open ceremony for the account, and one for somebody else.
+        for (id, who) in [("x", "ada"), ("y", "bob")] {
+            db.attempts.insert(id.into(), Attempt {
+                source: String::new(), until: 900, destination: None, nonce: String::new(),
+                step: Step::Factor(who.into()),
+            });
+        }
+        let right = json!({"action":"factor","code":generator.generate(240)});
+        let Reply::Signed(signed) = db.advance(Step::Reset(name, pending), &right, 240).unwrap() else {
+            panic!("an accepted code signs in")
+        };
+        assert_eq!(signed, sub);
+        assert_eq!(db.ends, vec![(sub.clone(), KillReason::CredentialsChanged)]);
+        assert!(!db.attempts.contains_key("x") && db.attempts.contains_key("y"));
+        let done = db.load("ada").unwrap().unwrap();
+        assert!(verify(&done.password, NEW) && !verify(&done.password, OLD));
+        assert!(done.reset.is_empty() && done.reset_expires == 0 && done.failures == 0 && done.retry == 0);
+        assert!(!done.totp.is_empty(), "the authenticator stays");
+        assert_eq!(db.administer(Value::Null, "t", 241).unwrap()["accounts"][0]["reset"], false);
+
+        assert_eq!(db.advance(Step::Start, &login("ada", OLD), 250).err(), Some(DENIED));
+        assert!(matches!(db.advance(Step::Start, &login("ada", NEW), 251), Ok(Reply::Next(Step::Factor(_), _))));
+        assert_eq!(
+            db.advance(Step::Start, &reset("ada", &code, "yet another long password"), 252).err(),
+            Some(DENIED),
+            "the value works once"
+        );
+        let rows = audit(&db);
+        assert!(rows.contains(&("reset_offered".into(), "platform:acme:native|boss".into())));
+        assert!(rows.contains(&("password_reset".into(), sub)));
+        assert_eq!(rows.iter().filter(|r| r.0 == "refused").count(), 3);
+        assert!(rows.iter().filter(|r| r.0 == "refused").all(|r| r.1 == UNVERIFIED));
+    }
+
+    #[test]
+    fn a_reset_expires_and_a_second_offer_replaces_the_first() {
+        let mut db = accounts();
+        active(&mut db, "ada", OLD);
+        let secret = with_totp(&mut db, "ada");
+        let generator = totp(secret, "ada").unwrap();
+        let (first, second) = ("1".repeat(64), "2".repeat(64));
+        db.administer(offer("ada", &first), "t", 200).unwrap();
+        assert_eq!(db.advance(Step::Start, &reset("ada", &first, NEW), 800).err(), Some(DENIED), "expired");
+        let Reply::Next(step, _) = db.advance(Step::Start, &reset("ada", &first, NEW), 799).unwrap() else {
+            panic!("still in time")
+        };
+        let late = json!({"action":"factor","code":generator.generate(801)});
+        assert_eq!(db.advance(step, &late, 801).err(), Some(DENIED), "expired between the two steps");
+        assert!(verify(&db.load("ada").unwrap().unwrap().password, OLD));
+
+        db.administer(offer("ada", &first), "t", 1000).unwrap();
+        let Reply::Next(held, _) = db.advance(Step::Start, &reset("ada", &first, NEW), 1001).unwrap() else {
+            panic!("offered again")
+        };
+        db.administer(offer("ada", &second), "t", 1002).unwrap();
+        assert_eq!(db.advance(Step::Start, &reset("ada", &first, NEW), 1003).err(), Some(DENIED), "replaced");
+        let code = json!({"action":"factor","code":generator.generate(1020)});
+        assert_eq!(db.advance(held, &code, 1020).err(), Some(DENIED), "a ceremony on the replaced value");
+        assert!(verify(&db.load("ada").unwrap().unwrap().password, OLD));
+        assert!(matches!(
+            db.advance(Step::Start, &reset("ada", &second, NEW), 1021),
+            Ok(Reply::Next(Step::Reset(..), _))
+        ));
+    }
+
+    #[test]
+    fn a_reset_is_refused_for_blocked_pending_unknown_and_single_factor_accounts() {
+        let mut db = accounts();
+        let code = "1".repeat(64);
+        active(&mut db, "ada", OLD);
+        assert_eq!(db.administer(offer("ada", &code), "t", 200).err(), Some(NO_FACTOR));
+        assert!(db.load("ada").unwrap().unwrap().reset.is_empty());
+        assert_eq!(db.administer(offer("nobody", &code), "t", 200).err(), Some("Unknown account."));
+        assert_eq!(db.administer(offer("ada", "short"), "t", 200).err(), Some("Invalid reset."));
+        db.administer(json!({"action":"invite","name":"cy","code":"c".repeat(64)}), "t", 200).unwrap();
+        assert_eq!(db.administer(offer("cy", &code), "t", 201).err(), Some("That account is not active."));
+        assert_eq!(db.advance(Step::Start, &reset("cy", &code, NEW), 202).err(), Some(DENIED));
+        assert!(db.load("cy").unwrap().unwrap().password.is_empty(), "a reset never activates");
+
+        active(&mut db, "bob", OLD);
+        with_totp(&mut db, "bob");
+        db.administer(offer("bob", &code), "t", 210).unwrap();
+        db.administer(json!({"action":"disable","name":"bob"}), "t", 211).unwrap();
+        assert_eq!(db.advance(Step::Start, &reset("bob", &code, NEW), 212).err(), Some(DENIED), "blocked after the offer");
+        assert_eq!(db.administer(offer("bob", &code), "t", 213).err(), Some("That account is not active."));
+
+        // The authenticator went after the offer: the value alone is never enough.
+        active(&mut db, "dee", OLD);
+        with_totp(&mut db, "dee");
+        db.administer(offer("dee", &code), "t", 220).unwrap();
+        db.advance(Step::Manage("dee".into()), &json!({"action":"remove_totp"}), 221).unwrap();
+        assert_eq!(db.advance(Step::Start, &reset("dee", &code, NEW), 222).err(), Some(NO_FACTOR));
+        assert!(verify(&db.load("dee").unwrap().unwrap().password, OLD));
+        assert!(!audit(&db).iter().any(|r| r.0 == "password_reset"));
+    }
+
+    #[test]
+    fn wrong_reset_values_wait_like_wrong_passwords_and_an_older_row_still_loads() {
+        let mut db = accounts();
+        active(&mut db, "ada", OLD);
+        with_totp(&mut db, "ada");
+        let code = "1".repeat(64);
+        db.administer(offer("ada", &code), "t", 200).unwrap();
+        for at in 210..215 {
+            assert!(db.advance(Step::Start, &reset("ada", &"2".repeat(64), NEW), at).is_err());
+        }
+        assert_eq!(db.advance(Step::Start, &reset("ada", &code, NEW), 215).err(), Some(DENIED), "waiting");
+        assert!(matches!(db.advance(Step::Start, &reset("ada", &code, NEW), 245), Ok(Reply::Next(..))));
+        assert!(guessable(&Step::Start, "reset"));
+
+        db.db.execute(
+            "UPDATE accounts SET data=json_remove(data,'$.reset','$.reset_expires') WHERE name='ada'",
+            [],
+        ).unwrap();
+        let old_row = db.load("ada").unwrap().unwrap();
+        assert!(old_row.reset.is_empty() && old_row.reset_expires == 0);
+    }
+
+    #[tokio::test]
+    async fn a_reset_over_the_routes_records_the_actor_ends_sessions_and_signs_in() {
+        let stack = stack(None);
+        let client = "10.0.0.1";
+        let (sub, secret) = {
+            let mut db = stack.native.0.lock().unwrap();
+            let sub = active(&mut db, "ada", OLD);
+            (sub, with_totp(&mut db, "ada"))
+        };
+        stack.sessions.create(Sid("s1".into()), CustodyId("s1".into()), sub.clone(), T0);
+        let code = "3".repeat(64);
+        let r = stack.account(Some("platform:acme:native%7Cboss"), offer("ada", &code)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let listing = body(r).await;
+        assert_eq!(listing["accounts"][0]["reset"], true);
+        assert!(!listing.to_string().contains(&code));
+
+        let (cookie, nonce) = stack.begin(client).await;
+        let r = stack.native("/auth/native", client, &cookie,
+            json!({"action":"reset","name":"ada","code":code,"password":NEW,"nonce":nonce})).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body(r).await, json!({"step":"factor"}));
+        let r = stack.native("/auth/native", client, &cookie,
+            json!({"action":"factor","code":"000000","nonce":nonce})).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body(r).await["error"], "invalid_authenticator_code");
+        let valid = totp(secret, "ada").unwrap().generate(T0.secs() as u64);
+        let r = stack.native("/auth/native", client, &cookie,
+            json!({"action":"factor","code":valid,"nonce":nonce})).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(r.headers().get_all(header::SET_COOKIE).iter().count() > 1, "session cookies are set");
+        assert_eq!(body(r).await, json!({"step":"done"}));
+        assert!(!stack.was_open("s1"), "the reset ended the session opened with the old password");
+
+        let db = stack.native.0.lock().unwrap();
+        assert!(verify(&db.load("ada").unwrap().unwrap().password, NEW));
+        let rows = audit(&db);
+        assert!(rows.contains(&("reset_offered".into(), "platform:acme:native%7Cboss".into())));
+        assert_eq!(rows.last().unwrap(), &("password_reset".to_string(), sub));
     }
 }

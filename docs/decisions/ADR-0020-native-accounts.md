@@ -49,6 +49,7 @@ An incorrect authenticator code returns `invalid_authenticator_code` while the o
 cookie-bound challenge remains valid. The server retains the same expiry, counts and audits
 the failure, and consumes the challenge when the account reaches its normal backoff limit.
 No public signup, password-reset-by-email or account recovery bypass is provided.
+ADR-0022 (2026-12-31) adds a password reset offered on the admin listener and finished behind the second factor.
 
 The wait after failed sign-ins is at most five minutes, holds back guesses only, never a passkey, and ends when an administrator allows
 the account again: a longer one would let anybody who reaches the port keep a person out.
