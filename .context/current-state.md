@@ -1,5 +1,7 @@
 # Current State
 
+2026-12-31 · ADR-0022 adds a native password reset: admin action `reset` stores a hashed one-time value for 10 minutes without touching the password; the `reset` sign-in step changes the password only after the authenticator code (or a passkey) is accepted. 18 native tests passed (filtered run). The passkey-only path has no automated test. No live rollout.
+
 2026-12-28 · Native authenticator codes can be corrected inside their original challenge until account backoff. Challenge expiry, replay protection and failure auditing still apply.
 
 2026-12-28 · ADR-0020 adds a localhost-only passkey page for desktop sign-in and registration using existing native transactions and the desktop handoff. Workspace tests passed (331 passed, one ignored). Chromium virtual-authenticator registration and sign-in passed against the built broker. No live rollout.
